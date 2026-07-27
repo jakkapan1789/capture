@@ -144,6 +144,21 @@ export const saveCapturePiece = async (id: string, pieceId: string, png: Blob) =
   });
 
 /**
+ * Replace a capture's thumbnail with one rasterised from the live stage.
+ *
+ * The thumbnail written by `save_capture` comes from the raw frame, so it goes
+ * stale the moment the capture is annotated - Rust cannot regenerate it itself,
+ * since it has no idea what an annotation is. `useCaptureThumbnail` is what
+ * calls this, on a long debounce, with a JPEG it already rasterised and encoded
+ * to match the backend's own thumbnail format.
+ */
+export const saveCaptureThumbnail = async (id: string, jpeg: Blob) =>
+  invoke<void>("save_capture_thumbnail", {
+    id,
+    jpeg: Array.from(new Uint8Array(await jpeg.arrayBuffer())),
+  });
+
+/**
  * These commands return raw bytes via `tauri::ipc::Response`, which arrives as an
  * ArrayBuffer rather than a JSON array of numbers - a meaningful difference for a
  * multi-megabyte screenshot.

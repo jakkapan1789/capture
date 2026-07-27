@@ -19,6 +19,7 @@
 //! piece was cut *from* is still an editable object underneath it, and the
 //! capture PNG is as untouched as ever.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -76,18 +77,25 @@ pub fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// Reject anything that could escape the gallery directory.
+/// Whether an id is safe to turn into a filename.
 ///
 /// Ids reach us from the frontend, so they are untrusted input that we then paste
-/// straight into a file path.
-fn validate_id(id: &str) -> Result<()> {
-    let ok = !id.is_empty()
+/// straight into a file path - this is what stops one escaping the gallery
+/// directory.
+///
+/// Public so a caller holding many ids - `delete_gallery_items` - can sort the
+/// bad ones out itself and still act on the rest, rather than one malformed id
+/// aborting the whole batch.
+pub fn is_valid_id(id: &str) -> bool {
+    !id.is_empty()
         && id.len() <= 64
         && id
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
 
-    if ok {
+fn validate_id(id: &str) -> Result<()> {
+    if is_valid_id(id) {
         Ok(())
     } else {
         Err(anyhow!("invalid capture id: {id:?}"))
@@ -122,6 +130,30 @@ fn encode_thumb(image: &RgbaImage) -> Result<Vec<u8>> {
         ExtendedColorType::Rgb8,
     )?;
     Ok(out)
+}
+
+/// Replace a capture's thumbnail with one the frontend already rasterised.
+///
+/// The frontend is the only thing that knows what an annotation is, so once a
+/// capture has been annotated the thumbnail generated in `save_capture` from the
+/// raw frame is stale - it should show what the capture actually looks like now.
+/// Rather than teach Rust the annotation model, the caller sends down a finished
+/// JPEG (already sized and encoded to match `save_capture`'s own thumbnail) and
+/// this just replaces the file.
+///
+/// A legacy `.thumb.png` is deleted if present: `read_thumb` prefers the JPEG
+/// but only when it exists, so leaving an old PNG behind would not itself cause
+/// a wrong read here - the point is that a capture cannot end up with both a
+/// fresh JPEG and a stale PNG sitting side by side once this has run.
+pub fn write_thumb(dir: &Path, id: &str, jpeg: &[u8]) -> Result<()> {
+    validate_id(id)?;
+    fs::create_dir_all(dir)?;
+    fs::write(thumb_path(dir, id), jpeg)?;
+    let legacy = legacy_thumb_path(dir, id);
+    if legacy.exists() {
+        fs::remove_file(legacy)?;
+    }
+    Ok(())
 }
 
 fn json_path(dir: &Path, id: &str) -> PathBuf {
@@ -160,9 +192,16 @@ pub fn read_piece(dir: &Path, capture_id: &str, piece_id: &str) -> Result<Vec<u8
     fs::read(&path).with_context(|| format!("reading piece {}", path.display()))
 }
 
+/// Split `<capture-id>.piece-<piece-id>.png` into its two ids.
+///
+/// Unambiguous because `is_valid_id` rejects a dot, so the first `.piece-` in
+/// the name is always the separator this wrote.
+fn parse_piece_name(name: &str) -> Option<(&str, &str)> {
+    name.strip_suffix(".png")?.split_once(".piece-")
+}
+
 /// Every piece file belonging to a capture, as `(path, piece_id)`.
 fn pieces_of(dir: &Path, capture_id: &str) -> Vec<(PathBuf, String)> {
-    let prefix = piece_prefix(capture_id);
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -170,9 +209,27 @@ fn pieces_of(dir: &Path, capture_id: &str) -> Vec<(PathBuf, String)> {
     entries
         .filter_map(|entry| {
             let path = entry.ok()?.path();
-            let name = path.file_name()?.to_str()?;
-            let piece_id = name.strip_prefix(&prefix)?.strip_suffix(".png")?;
-            Some((path.clone(), piece_id.to_string()))
+            let (owner, piece_id) = parse_piece_name(path.file_name()?.to_str()?)?;
+            (owner == capture_id).then(|| (path.clone(), piece_id.to_string()))
+        })
+        .collect()
+}
+
+/// Every piece file belonging to any of `ids`, in one pass over the directory.
+///
+/// Deleting in bulk used to call `pieces_of` per capture, so removing 200 of
+/// them read the whole gallery directory 200 times. The pieces of a hundred
+/// captures cost the same single scan as the pieces of one.
+fn pieces_of_any(dir: &Path, ids: &HashSet<&str>) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+
+    entries
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let (owner, _) = parse_piece_name(path.file_name()?.to_str()?)?;
+            ids.contains(owner).then_some(path)
         })
         .collect()
 }
@@ -369,16 +426,37 @@ pub fn list_items(dir: &Path) -> Result<Vec<CaptureMeta>> {
 
 pub fn delete_item(dir: &Path, id: &str) -> Result<()> {
     validate_id(id)?;
+    delete_items(dir, std::slice::from_ref(&id))
+}
 
-    let mut targets = vec![
-        png_path(dir, id),
-        thumb_path(dir, id),
-        legacy_thumb_path(dir, id),
-        json_path(dir, id),
-    ];
+/// Delete several captures with one directory scan and one trash operation.
+///
+/// Both costs are per *call*, not per file: the scan reads the whole gallery
+/// directory, and the trash operation pays for a Shell file operation. Deleting
+/// captures one at a time paid both once each, which is what made clearing a
+/// large selection take seconds.
+pub fn delete_items(dir: &Path, ids: &[&str]) -> Result<()> {
+    for id in ids {
+        validate_id(id)?;
+    }
+    if ids.is_empty() {
+        return Ok(());
+    }
+
+    let mut targets: Vec<PathBuf> = ids
+        .iter()
+        .flat_map(|id| {
+            [
+                png_path(dir, id),
+                thumb_path(dir, id),
+                legacy_thumb_path(dir, id),
+                json_path(dir, id),
+            ]
+        })
+        .collect();
     // Cut-outs are stored as sibling files, so deleting a capture has to take
     // them with it or they are orphaned forever - nothing else references them.
-    targets.extend(pieces_of(dir, id).into_iter().map(|(path, _)| path));
+    targets.extend(pieces_of_any(dir, &ids.iter().copied().collect()));
 
     remove_files(targets);
     Ok(())
@@ -400,25 +478,42 @@ pub fn delete_item(dir: &Path, id: &str) -> Result<()> {
 /// half-written capture must still be fully removable. If there is no trash to
 /// move to, as in a headless or sandboxed environment, it falls back to a
 /// permanent delete so a delete never simply fails.
+///
+/// The fallback is tried per file before it gives up on the trash entirely.
+/// `delete_all` is one operation that fails as a whole, so with a batched delete
+/// a single locked or vanished path would otherwise send a few hundred
+/// recoverable captures to a permanent unlink - both losing them and producing
+/// exactly the burst of raw deletes this routine exists to avoid.
 fn remove_files(paths: Vec<PathBuf>) {
     let existing: Vec<PathBuf> = paths.into_iter().filter(|path| path.exists()).collect();
     if existing.is_empty() {
         return;
     }
 
-    // Tests must not move files into the developer's or the CI runner's trash,
-    // and must not depend on one existing; they exercise the same target list
-    // and just remove permanently.
-    #[cfg(not(test))]
-    {
-        if trash::delete_all(&existing).is_ok() {
-            return;
-        }
-    }
-
-    for path in existing {
+    for path in refused_by_the_trash(existing) {
         let _ = fs::remove_file(path);
     }
+}
+
+/// The paths the trash would not take, which are the only ones to unlink.
+#[cfg(not(test))]
+fn refused_by_the_trash(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    if trash::delete_all(&paths).is_ok() {
+        return Vec::new();
+    }
+
+    paths
+        .into_iter()
+        .filter(|path| trash::delete(path).is_err())
+        .collect()
+}
+
+/// Tests must not move files into the developer's or the CI runner's trash, and
+/// must not depend on one existing; they exercise the same target list and just
+/// remove permanently.
+#[cfg(test)]
+fn refused_by_the_trash(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths
 }
 
 #[cfg(test)]
@@ -466,6 +561,46 @@ mod tests {
         delete_item(&dir, capture).unwrap();
         assert!(read_piece(&dir, capture, "keep").is_err(), "pieces should follow the capture");
         assert_eq!(read_piece(&dir, "cap-2", "other").unwrap(), b"png-c");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A batched delete takes the same files a loop of single deletes would,
+    /// which is the whole claim being made by collapsing the directory scan.
+    ///
+    /// The files are written by hand rather than through `save_capture`: ids are
+    /// `cap-<millis>`, and four captures written in a loop can land in the same
+    /// millisecond and share one - which made this test fail on the ids rather
+    /// than on the behaviour it is about.
+    #[test]
+    fn deleting_a_batch_takes_every_capture_and_its_pieces() {
+        let dir = std::env::temp_dir().join(format!("capture-batch-{}", now_millis()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let doomed = ["batch-a", "batch-b", "batch-c"];
+        let survivor = "batch-keep";
+        for id in doomed.iter().chain(std::iter::once(&survivor)) {
+            fs::write(png_path(&dir, id), b"png").unwrap();
+            fs::write(thumb_path(&dir, id), b"jpg").unwrap();
+            fs::write(legacy_thumb_path(&dir, id), b"png").unwrap();
+            fs::write(json_path(&dir, id), b"{}").unwrap();
+            write_piece(&dir, id, "piece", b"png").unwrap();
+        }
+
+        delete_items(&dir, &doomed).unwrap();
+
+        for id in doomed {
+            assert!(!png_path(&dir, id).exists(), "capture {id} should be gone");
+            assert!(!json_path(&dir, id).exists(), "metadata for {id} should be gone");
+            assert!(!thumb_path(&dir, id).exists(), "thumbnail for {id} should be gone");
+            assert!(
+                !legacy_thumb_path(&dir, id).exists(),
+                "legacy thumbnail for {id} should be gone"
+            );
+            assert!(read_piece(&dir, id, "piece").is_err(), "piece of {id} should be gone");
+        }
+        assert!(png_path(&dir, survivor).exists(), "an unlisted capture must survive");
+        assert_eq!(read_piece(&dir, survivor, "piece").unwrap(), b"png");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -588,6 +723,29 @@ mod tests {
         assert!(validate_id("../../etc/passwd").is_err());
         assert!(validate_id("cap/../../x").is_err());
         assert!(validate_id("").is_err());
+    }
+
+    /// The gallery strip re-rasterises a thumbnail once a capture has been
+    /// annotated, and hands it to Rust as finished bytes. `write_thumb` has to
+    /// replace whatever thumbnail is already there, and take a legacy PNG one
+    /// with it so `read_thumb` cannot keep preferring stale pixels.
+    ///
+    /// Fixtures are written directly with an explicit id rather than through
+    /// `save_capture` in a loop - ids are `cap-<millis>` and would collide.
+    #[test]
+    fn write_thumb_replaces_the_existing_one_and_drops_a_legacy_png() {
+        let dir = std::env::temp_dir().join(format!("capture-write-thumb-{}", now_millis()));
+        let id = "cap-write-thumb";
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(thumb_path(&dir, id), b"old-jpeg").unwrap();
+        fs::write(legacy_thumb_path(&dir, id), b"old-png").unwrap();
+
+        write_thumb(&dir, id, b"new-jpeg").unwrap();
+
+        assert_eq!(read_thumb(&dir, id).unwrap(), b"new-jpeg", "should read the fresh thumbnail");
+        assert!(!legacy_thumb_path(&dir, id).exists(), "legacy PNG thumbnail should be gone");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

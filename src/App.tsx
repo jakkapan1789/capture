@@ -116,8 +116,17 @@ function CaptureApp() {
     setTimeout(() => setStatus(null), 2600);
   }, []);
 
+  /**
+   * Captures already dropped from the strip whose files are still being removed.
+   *
+   * A listing that races a delete would otherwise put a capture back on screen
+   * moments after it was removed, because its files are still on disk.
+   */
+  const deletingRef = useRef<Set<string>>(new Set());
+
   const refresh = useCallback(async () => {
-    setItems(await listGallery());
+    const listed = await listGallery();
+    setItems(listed.filter((item) => !deletingRef.current.has(item.id)));
   }, []);
 
   const openCapture = useCallback(
@@ -221,13 +230,44 @@ function CaptureApp() {
     }
   };
 
-  const onDelete = useCallback(
-    async (id: string) => {
-      await deleteGalleryItem(id);
-      setOpen((current) => (current?.meta.id === id ? null : current));
-      await refresh();
+  /**
+   * Take captures off screen first, remove their files afterwards.
+   *
+   * The removal goes through the OS trash, which is a Shell file operation
+   * costing real milliseconds - waiting on it before repainting is what made
+   * deleting a large selection feel like a hang. Nothing on screen depends on
+   * the result, so the strip updates now and the files follow.
+   *
+   * The reconciling `refresh` at the end is what makes a failed delete visible:
+   * the capture reappears, under a message saying why.
+   */
+  const removeCaptures = useCallback(
+    (ids: string[], remove: () => Promise<unknown>) => {
+      const gone = new Set(ids);
+      ids.forEach((id) => deletingRef.current.add(id));
+      setItems((current) => current.filter((item) => !gone.has(item.id)));
+      // Close the editor if the capture it was showing is now gone.
+      setOpen((current) => (current && gone.has(current.meta.id) ? null : current));
+
+      void (async () => {
+        try {
+          await remove();
+        } catch (error) {
+          flash(`Delete failed: ${error}`);
+        } finally {
+          ids.forEach((id) => deletingRef.current.delete(id));
+          await refresh();
+        }
+      })();
     },
-    [refresh],
+    [refresh, flash],
+  );
+
+  const onDelete = useCallback(
+    (id: string) => {
+      removeCaptures([id], () => deleteGalleryItem(id));
+    },
+    [removeCaptures],
   );
 
   const onCopy = async (blob: Blob) => {
@@ -297,7 +337,7 @@ function CaptureApp() {
     },
     [openCapture],
   );
-  const handleDelete = useCallback((id: string) => void onDelete(id), [onDelete]);
+  const handleDelete = onDelete;
   const handleCleanUp = useCallback(() => setCleanUpOpen(true), []);
 
   /** Copy a capture's original PNG - no annotations - straight to the clipboard. */
@@ -329,19 +369,14 @@ function CaptureApp() {
     [flash],
   );
 
+  // Resolves as soon as the captures are off screen, so the clean-up dialog
+  // closes on the click rather than after a few hundred files have been moved.
   const deleteMany = useCallback(
     async (ids: string[]) => {
-      try {
-        await deleteGalleryItems(ids);
-        // Close the editor if the capture it was showing is now gone.
-        if (openIdRef.current && ids.includes(openIdRef.current)) setOpen(null);
-        await refresh();
-        flash(ids.length > 1 ? `Deleted ${ids.length} captures` : "Deleted 1 capture");
-      } catch (error) {
-        flash(`Delete failed: ${error}`);
-      }
+      removeCaptures(ids, () => deleteGalleryItems(ids));
+      flash(ids.length > 1 ? `Deleted ${ids.length} captures` : "Deleted 1 capture");
     },
-    [refresh, flash],
+    [removeCaptures, flash],
   );
 
   const captureActions = (

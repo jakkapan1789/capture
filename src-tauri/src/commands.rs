@@ -459,6 +459,23 @@ pub fn save_capture_piece<R: Runtime>(
     to_string_err(storage::write_piece(&dir, &id, &piece_id, &png))
 }
 
+/// Replace a capture's thumbnail with one the frontend rasterised from the live
+/// stage.
+///
+/// The thumbnail `save_capture` writes comes from the raw frame, so it goes
+/// stale the moment a capture is annotated. Rust has no idea what an arrow is,
+/// so it cannot regenerate this itself - the frontend already knows how to
+/// rasterise the stage for `exportBlob`, and sends the finished JPEG down here.
+#[tauri::command]
+pub fn save_capture_thumbnail<R: Runtime>(
+    app: AppHandle<R>,
+    id: String,
+    jpeg: Vec<u8>,
+) -> Result<(), String> {
+    let dir = gallery_dir(&app)?;
+    to_string_err(storage::write_thumb(&dir, &id, &jpeg))
+}
+
 #[tauri::command]
 pub fn read_capture_piece<R: Runtime>(
     app: AppHandle<R>,
@@ -508,31 +525,32 @@ pub fn delete_gallery_item<R: Runtime>(app: AppHandle<R>, id: String) -> Result<
 ///
 /// One command rather than a call per id: a cleanup can span hundreds of
 /// captures, and each round trip would otherwise re-resolve the gallery path and
-/// re-cross the IPC boundary. Individual failures are collected rather than
-/// aborting, so one unreadable file cannot strand the rest.
+/// re-cross the IPC boundary. The whole set is then removed in one storage call,
+/// which is what keeps the directory scan and the trash operation to one each.
+///
+/// A malformed id is reported but does not abort the batch - it is the one
+/// failure that can be told apart before touching the disk, and the rest of a
+/// cleanup must not be stranded by it.
 #[tauri::command]
 pub fn delete_gallery_items<R: Runtime>(
     app: AppHandle<R>,
     ids: Vec<String>,
 ) -> Result<usize, String> {
     let dir = gallery_dir(&app)?;
-    let mut deleted = 0usize;
-    let mut failures = Vec::new();
+    let (valid, invalid): (Vec<String>, Vec<String>) =
+        ids.into_iter().partition(|id| storage::is_valid_id(id));
 
-    for id in &ids {
-        match storage::delete_item(&dir, id) {
-            Ok(()) => deleted += 1,
-            Err(error) => failures.push(format!("{id}: {error}")),
-        }
-    }
+    let targets: Vec<&str> = valid.iter().map(String::as_str).collect();
+    to_string_err(storage::delete_items(&dir, &targets))?;
 
-    if failures.is_empty() {
-        Ok(deleted)
+    if invalid.is_empty() {
+        Ok(valid.len())
     } else {
         Err(format!(
-            "deleted {deleted} of {}, failed: {}",
-            ids.len(),
-            failures.join("; ")
+            "deleted {} of {}, invalid ids: {}",
+            valid.len(),
+            valid.len() + invalid.len(),
+            invalid.join(", ")
         ))
     }
 }

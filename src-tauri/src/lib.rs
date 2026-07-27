@@ -66,6 +66,7 @@ pub fn run() {
             commands::read_capture_thumbnail,
             commands::save_annotations,
             commands::save_capture_piece,
+            commands::save_capture_thumbnail,
             commands::read_capture_piece,
             commands::list_gallery,
             commands::load_gallery_item,
