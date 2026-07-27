@@ -1,4 +1,4 @@
-import { Image as KonvaImage } from "react-konva";
+import { Group, Image as KonvaImage, Rect } from "react-konva";
 import type { ImageAnnotation } from "../../lib/types";
 
 /**
@@ -27,6 +27,12 @@ interface Props {
   /** Resolved pixels for `external` pastes, if still in memory. */
   externalImage?: CanvasImageSource;
   draggable: boolean;
+  /**
+   * `1 / fitScale`, the same correction the crop rectangle applies, so the
+   * marching-ants stroke on a cut-out stays a constant width on screen instead
+   * of shrinking and growing with the view.
+   */
+  strokeScale: number;
   onChange: (patch: Partial<ImageAnnotation>) => void;
 }
 
@@ -37,6 +43,7 @@ export default function ImageObject({
   pieceImage,
   externalImage,
   draggable,
+  strokeScale,
   onChange,
 }: Props) {
   const { x, y, width, height, source } = annotation;
@@ -50,6 +57,12 @@ export default function ImageObject({
    * the separation.
    */
   const floating = source.kind === "external";
+
+  // A cut-out is anything that isn't a paste from outside the capture - both
+  // `capture` (a live rectangle into pixels already on disk) and `piece` (a
+  // flattened cut) were lifted straight out of the picture, so both get
+  // Paint's marching-ants outline instead of the pasted-image drop shadow.
+  const cutOut = !floating;
 
   // A cut-out from another capture must draw that capture's pixels, not the
   // ones underneath it here.
@@ -65,22 +78,17 @@ export default function ImageObject({
   if (!image) return null;
 
   return (
-    <KonvaImage
+    <Group
       id={annotation.id}
-      image={image}
       x={x}
       y={y}
-      width={width}
-      height={height}
-      crop={source.kind === "capture" ? source.crop : undefined}
       draggable={draggable}
-      shadowColor="#000000"
-      shadowBlur={floating ? 8 : 0}
-      shadowOpacity={floating ? 0.35 : 0}
       onDragEnd={(event) => onChange({ x: event.target.x(), y: event.target.y() })}
       onTransformEnd={(event) => {
         // Fold Konva's scale back into width/height so the crop rectangle and
-        // any later transform keep working in plain image pixels.
+        // any later transform keep working in plain image pixels. Read the
+        // scale off the Group - the Transformer binds to it, not the image -
+        // and reset it to 1 so the next resize starts from a clean baseline.
         const node = event.target;
         const scaleX = node.scaleX();
         const scaleY = node.scaleY();
@@ -89,10 +97,44 @@ export default function ImageObject({
         onChange({
           x: node.x(),
           y: node.y(),
-          width: Math.max(8, node.width() * scaleX),
-          height: Math.max(8, node.height() * scaleY),
+          width: Math.max(8, width * scaleX),
+          height: Math.max(8, height * scaleY),
         });
       }}
-    />
+    >
+      <KonvaImage
+        image={image}
+        width={width}
+        height={height}
+        crop={source.kind === "capture" ? source.crop : undefined}
+        shadowColor="#000000"
+        shadowBlur={floating ? 8 : 0}
+        shadowOpacity={floating ? 0.35 : 0}
+      />
+      {cutOut && (
+        <>
+          {/* Windows Paint's two-tone marching ants: a solid white base so the
+              black dashes still read against a dark picture, and vice versa.
+              Static, not animated - marching them would repaint this layer
+              every frame for no functional gain (see SPEC.md on the cost of a
+              shape with fill, stroke and a shadow). */}
+          <Rect
+            width={width}
+            height={height}
+            stroke="#ffffff"
+            strokeWidth={strokeScale}
+            listening={false}
+          />
+          <Rect
+            width={width}
+            height={height}
+            stroke="#000000"
+            strokeWidth={strokeScale}
+            dash={[4 * strokeScale, 4 * strokeScale]}
+            listening={false}
+          />
+        </>
+      )}
+    </Group>
   );
 }

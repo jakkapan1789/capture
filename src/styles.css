@@ -391,6 +391,41 @@ button {
   outline-offset: 2px;
 }
 
+/* The step badge's number override. Narrow - it only ever holds a couple of
+   digits - and centred, matching the digit it is editing. */
+.step-number-input {
+  width: 40px;
+  height: 32px;
+  padding: 0 4px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.step-number-input:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+/* The blur/pixelate strength slider. A plain native range rather than a
+   custom-drawn one, restyled just enough to fit the dark toolbar. */
+.blur-level-slider {
+  width: 90px;
+  accent-color: var(--blue);
+  cursor: pointer;
+}
+
+/* Keeps the digits from nudging the slider's width as the level changes. */
+.blur-level-value {
+  min-width: 24px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 /* ---------- history header ---------- */
 
 .gallery-header {
@@ -1233,14 +1268,22 @@ button {
   right: 10px;
   width: 22px;
   height: 22px;
-  border-radius: 50%;
+  padding: 0;
   border: none;
+  border-radius: 50%;
   background: rgba(0, 0, 0, 0.65);
   color: #fff;
   font-size: 15px;
   line-height: 1;
   cursor: pointer;
   opacity: 0;
+  /* Flex centring rather than the button's own text-layout padding, which is
+     what was sitting the glyph off to one side. The times sign's own ink
+     still reads a hair high once boxed exactly, hence the 1px nudge. */
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-top: 1px;
 }
 
 .gallery-list li:hover .gallery-delete {

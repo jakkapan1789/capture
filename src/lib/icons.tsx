@@ -147,6 +147,21 @@ export const MosaicIcon = (props: { size?: number }) => (
   </Svg>
 );
 
+/** A checkmark: confirm the crop that is currently drawn. */
+export const CheckIcon = (props: { size?: number }) => (
+  <Svg {...props}>
+    <path d="M4.5 12.5 L9.5 17.5 L19.5 6.5" />
+  </Svg>
+);
+
+/** A cross: discard the crop and restore whatever was there before. */
+export const CrossIcon = (props: { size?: number }) => (
+  <Svg {...props}>
+    <path d="M5.5 5.5 L18.5 18.5" />
+    <path d="M18.5 5.5 L5.5 18.5" />
+  </Svg>
+);
+
 /** Arrows to the corners: bring the whole image back into view. */
 export const ExpandIcon = (props: { size?: number }) => (
   <Svg {...props}>
@@ -242,6 +257,20 @@ export const OcrIcon = (props: { size?: number }) => (
     <path d="M7 19.5 H3.5 V16" />
     <path d="M8 9.2 H16" />
     <path d="M12 9.2 V15" />
+  </Svg>
+);
+
+/** Finder patterns inside a frame: read the code in this region. */
+export const ScanIcon = (props: { size?: number }) => (
+  <Svg {...props}>
+    <path d="M3.5 8 V4.5 H7" />
+    <path d="M17 4.5 H20.5 V8" />
+    <path d="M20.5 16 V19.5 H17" />
+    <path d="M7 19.5 H3.5 V16" />
+    <rect x="7.8" y="7.8" width="3.4" height="3.4" />
+    <rect x="7.8" y="12.8" width="3.4" height="3.4" />
+    <rect x="12.8" y="7.8" width="3.4" height="3.4" />
+    <path d="M12.8 12.8 H16.2 V16.2" />
   </Svg>
 );
 

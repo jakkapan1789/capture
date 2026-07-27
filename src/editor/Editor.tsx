@@ -44,6 +44,7 @@ import {
 } from "../lib/images";
 import type { ObjectClipboard } from "../App";
 import ContextMenu from "../components/ContextMenu";
+import { formatLabel, scanCanvas } from "../lib/barcode";
 import {
   readCaptureImage,
   readCapturePiece,
@@ -57,6 +58,8 @@ import {
   ACCENT,
   ANNOTATION_FONT,
   ANNOTATION_LINE_HEIGHT,
+  blurLevel,
+  blurStrength,
   colorOf,
   colorPatch,
   createId,
@@ -76,6 +79,7 @@ import {
   type Tool,
 } from "../lib/types";
 import TextResultDialog from "./TextResultDialog";
+import { useCaptureThumbnail } from "./useCaptureThumbnail";
 import Toolbar from "./Toolbar";
 import ArrowShape from "./shapes/ArrowShape";
 import BlurRegion from "./shapes/BlurRegion";
@@ -107,6 +111,7 @@ const SHORTCUTS: Record<string, Tool> = {
   c: "crop",
   x: "cut",
   g: "ocr",
+  q: "scan",
 };
 
 /** Tools whose selection box the transformer can resize. */
@@ -145,6 +150,7 @@ function draftBounds(draft: Draft): RectBounds {
     height: Math.abs(draft.y - draft.startY),
   };
 }
+
 
 export default function Editor({
   meta,
@@ -242,8 +248,14 @@ export default function Editor({
    * only then be told it does nothing.
    */
   const [canReadText, setCanReadText] = useState(false);
-  /** Lines OCR found, shown for review. Null when the dialog is closed. */
-  const [foundText, setFoundText] = useState<string[] | null>(null);
+  /**
+   * What OCR or a code scan found, shown for review. Null when the dialog is
+   * closed. One piece of state because one dialog serves both - they differ
+   * only in what the result is called.
+   */
+  const [found, setFound] = useState<{ lines: string[]; title: string; hint: string } | null>(
+    null,
+  );
 
   useEffect(() => {
     void textRecognitionAvailable()
@@ -272,6 +284,46 @@ export default function Editor({
         : { x: 0, y: 0, width: meta.width, height: meta.height },
     [cropping, crop, meta.width, meta.height],
   );
+
+  /**
+   * The crop that existed when crop mode was entered, so Cancel has something
+   * to restore.
+   *
+   * Read fresh every render into a plain ref, then snapshotted into a second
+   * ref only on the render where `cropping` turns true - putting `crop` itself
+   * in that effect's dependency list would re-snapshot on every drag of the
+   * box being drawn, which would make Cancel restore the box as it currently
+   * stands rather than the one that was there before crop mode opened.
+   */
+  const cropRef = useRef(crop);
+  cropRef.current = crop;
+  const cropBeforeRef = useRef<typeof crop>(undefined);
+  useEffect(() => {
+    if (cropping) cropBeforeRef.current = cropRef.current;
+  }, [cropping]);
+
+  /** Commit the box on screen as the crop. The viewport then shrinks to it. */
+  const applyCrop = useCallback(() => {
+    setTool("select");
+  }, []);
+
+  /** Withdraw crop mode, putting back whatever crop existed before it opened. */
+  const cancelCrop = useCallback(() => {
+    const before = cropBeforeRef.current;
+    const withoutCrop = annotations.filter((annotation) => annotation.type !== "crop");
+    replaceAll(before ? [...withoutCrop, before] : withoutCrop);
+    setTool("select");
+  }, [annotations, replaceAll]);
+
+  /**
+   * Whether the pointer is over the crop box right now, while cropping.
+   *
+   * The only thing this drives is the stage cursor, below - a "move" cursor
+   * over the box is what tells you it can be dragged, the same signal a plain
+   * `draggable` DOM element gets from the browser for free but a Konva shape
+   * does not.
+   */
+  const [cropBoxHovered, setCropBoxHovered] = useState(false);
 
   const selected = annotations.filter((annotation) => selectedIds.includes(annotation.id));
   const single = selected.length === 1 ? selected[0] : null;
@@ -347,6 +399,18 @@ export default function Editor({
     return () => clearTimeout(timer);
   }, [meta.id, annotations, dirty]);
 
+  // Keep the history strip's thumbnail showing what this capture actually looks
+  // like. Separate from the autosave above, and far lazier, because the
+  // annotations are the data and the thumbnail is only decoration.
+  useCaptureThumbnail({
+    captureId: meta.id,
+    stageRef,
+    overlayLayerRef,
+    selectedIds,
+    annotations,
+    dirty,
+  });
+
   // The debounce timer is cleared on unmount, so an edit made in the last 600ms
   // before switching captures would otherwise be dropped. Flush it instead.
   const pending = useRef({ id: meta.id, annotations });
@@ -385,15 +449,18 @@ export default function Editor({
       .filter((node): node is Konva.Node => Boolean(node));
 
     const resizable = selected.length === 1 && RESIZABLE.has(selected[0].type);
-    // Text is not resizable, so it used to get no transformer at all - and so no
-    // sign of being selected. Attach it for the border alone, with resize off so
-    // no anchors appear: just an outline saying "this is the text you picked".
-    const singleText = selected.length === 1 && selected[0].type === "text";
-    transformer.nodes(selected.length > 1 || resizable || singleText ? nodes : []);
+    // Neither text nor a step badge is resizable, so both used to get no
+    // transformer at all - and so no sign of being selected. Attach either for
+    // the border alone, with resize off so no anchors appear: just an outline
+    // saying "this is the one you picked".
+    const singleBorderOnly =
+      selected.length === 1 && (selected[0].type === "text" || selected[0].type === "step");
+    transformer.nodes(selected.length > 1 || resizable || singleBorderOnly ? nodes : []);
     transformer.resizeEnabled(resizable);
-    // Padding only for text. A shape already has its own outline, and offsetting
-    // the transformer border off it just draws a second border beside the first.
-    transformer.padding(singleText ? 3 : 0);
+    // Padding only for the border-only case. A shape already has its own
+    // outline, and offsetting the transformer border off it just draws a
+    // second border beside the first.
+    transformer.padding(singleBorderOnly ? 3 : 0);
     transformer.getLayer()?.batchDraw();
   }, [selected, annotations, cropping, crop]);
 
@@ -788,6 +855,22 @@ export default function Editor({
         return;
       }
 
+      // Confirm or discard the crop box, the way Photos does. Checked ahead of
+      // the plain Escape handling below, or leaving crop mode this way would
+      // also fall through to clearing the selection and abandoning a cut.
+      if (cropping) {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          applyCrop();
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          cancelCrop();
+          return;
+        }
+      }
+
       if (event.key === "Escape") {
         // Escape dismisses the menu first, before touching the selection.
         if (menu) {
@@ -845,6 +928,9 @@ export default function Editor({
     selectTool,
     abandonUnmovedCut,
     unit,
+    cropping,
+    applyCrop,
+    cancelCrop,
   ]);
 
   /* ---------- pointer ---------- */
@@ -890,6 +976,21 @@ export default function Editor({
     // transformer the instant you grab a handle - making resize impossible for
     // every resizable type.
     if (event.target.getLayer() === overlayLayerRef.current) return;
+
+    // The crop box itself is content-layer, not overlay, and while cropping
+    // `tool` stays `"crop"` for as long as the box is open to adjustment - so
+    // without this, a mousedown meant to *move* the box instead fell through
+    // to the `tool !== "select"` branch below and started drawing a brand new
+    // crop from that point, replacing the one just drawn with a small one
+    // pinned to the click. `annotationIdAt` cannot be reused here: it deliberately
+    // excludes the crop annotation, via `isSelectable`, from ordinary click
+    // selection. Letting the event through (rather than handling it) is what
+    // lets the Rect's own `draggable` take the mousedown as the start of a drag.
+    if (cropping && crop) {
+      for (let node: Konva.Node | null = event.target; node; node = node.getParent()) {
+        if (node.id() === crop.id) return;
+      }
+    }
 
     const position = pointer();
     if (!position) return;
@@ -991,7 +1092,15 @@ export default function Editor({
       }
       case "blur": {
         if (bounds.width < MIN_DRAW || bounds.height < MIN_DRAW) return;
-        add({ id: createId(), type: "blur", ...bounds, mode: "blur", strength: 12 * unit });
+        // Level 20 is the default the slider opens on; see `blurStrength` for
+        // why that reproduces the old fixed value.
+        add({
+          id: createId(),
+          type: "blur",
+          ...bounds,
+          mode: "blur",
+          strength: blurStrength(20, unit),
+        });
         return;
       }
       case "crop": {
@@ -1002,10 +1111,11 @@ export default function Editor({
           ...annotations.filter((annotation) => annotation.type !== "crop"),
           { id, type: "crop", ...bounds },
         ]);
-        // Apply it straight away, like Paint does. Staying in crop mode would
-        // leave the whole image on screen and look like nothing had happened.
-        // Pressing C again reopens the full image to adjust the box.
-        setTool("select");
+        // Stay in crop mode, like Photos does: the box just drawn is a
+        // proposal, not yet applied. It can still be dragged and resized from
+        // any edge - see the Transformer effect - until Apply or Enter commits
+        // it, or Cancel or Escape throws it away and restores whatever crop
+        // was there before crop mode was entered.
         return;
       }
       case "cut": {
@@ -1091,9 +1201,49 @@ export default function Editor({
             // Shown rather than copied: OCR is good but not perfect, and a
             // mistake handed straight to the clipboard is only discovered after
             // it has been pasted somewhere.
-            setFoundText(lines.map((line) => line.text));
+            setFound({
+              lines: lines.map((line) => line.text),
+              title: "Text found",
+              hint: `${lines.length} ${lines.length === 1 ? "line" : "lines"} — edit before copying if anything is wrong`,
+            });
           })();
         }, "image/png");
+        return;
+      }
+      case "scan": {
+        if (bounds.width < MIN_DRAW || bounds.height < MIN_DRAW) return;
+
+        // Same region treatment as OCR, for the same reason: a code covered by
+        // a blur must stay unreadable, and reading the stored pixels instead
+        // would decode straight through it.
+        const canvas = rasterizeRegion(bounds);
+        if (!canvas) return;
+
+        setTool("select");
+        onNotify("Scanning...");
+        void (async () => {
+          let codes;
+          try {
+            codes = await scanCanvas(canvas);
+          } catch (error) {
+            onNotify(`Could not scan that: ${error}`);
+            return;
+          }
+
+          if (codes.length === 0) {
+            onNotify("No barcode or QR code found there");
+            return;
+          }
+
+          const formats = [...new Set(codes.map((code) => formatLabel(code.format)))];
+          setFound({
+            lines: codes.map((code) => code.text),
+            title: codes.length === 1 ? "Code found" : `${codes.length} codes found`,
+            // The symbology is worth stating: it is the quickest way to tell a
+            // payload that decoded oddly from one that is simply odd.
+            hint: `${formats.join(", ")} — check the contents before using them`,
+          });
+        })();
         return;
       }
       case "step": {
@@ -1354,11 +1504,48 @@ export default function Editor({
     }
   };
 
+  /**
+   * Set or clear a badge's numbering anchor.
+   *
+   * Clearing the field removes the override outright. Typing a value removes
+   * it too, if that value is exactly what the badge would already show without
+   * one - otherwise a badge left untouched at its already-correct number would
+   * silently pin it there, immune to an earlier badge being deleted later.
+   */
+  const setStepNumber = (id: string, value: number | null) => {
+    const annotation = annotations.find((candidate) => candidate.id === id);
+    if (!annotation || annotation.type !== "step") return;
+
+    if (value === null) {
+      update(id, { number: undefined });
+      return;
+    }
+
+    const natural = stepNumbers(
+      annotations.map((candidate) =>
+        candidate.id === id && candidate.type === "step"
+          ? { ...candidate, number: undefined }
+          : candidate,
+      ),
+    ).get(id);
+    update(id, { number: value === natural ? undefined : value });
+  };
+
+  /** Set the blur/pixelate strength for the selected region, as a 1-100 level. */
+  const applyBlurLevel = (level: number) => {
+    if (single?.type === "blur") update(single.id, { strength: blurStrength(level, unit) });
+  };
+
   // Show the controls' current value from the selection when there is one, so the
   // toolbar reflects what you are looking at rather than what you last picked.
   const activeColor =
     (single && colorOf(single)) ?? (highlightContext ? style.highlightColor : style.color);
   const activeFontSize = single?.type === "text" ? single.fontSize : style.fontSize;
+  /** The digit the selected badge actually shows, override or not. */
+  const activeStepNumber = single?.type === "step" ? numbers.get(single.id) : undefined;
+  // The fallback here is never actually shown - Toolbar only reads this while
+  // a blur region is the single selection - but the prop still needs a number.
+  const activeBlurLevel = single?.type === "blur" ? blurLevel(single.strength, unit) : 20;
   const showColor =
     ["text", "arrow", "rect", "highlight", "step"].includes(tool) ||
     selected.some((annotation) => colorOf(annotation) !== null);
@@ -1403,13 +1590,19 @@ export default function Editor({
         fontSize={activeFontSize}
         onFontSizeChange={applyFontSize}
         onResetCrop={() => crop && remove([crop.id])}
+        onApplyCrop={applyCrop}
+        onCancelCrop={cancelCrop}
         onReorderStep={(delta) => single && reorderStep(single.id, delta)}
+        stepNumber={activeStepNumber}
+        onStepNumberChange={(value) => single && setStepNumber(single.id, value)}
         onToggleBlurMode={() =>
           single?.type === "blur" &&
           update(single.id, {
             mode: single.mode === "blur" ? "pixelate" : "blur",
           } as Partial<BlurAnnotation>)
         }
+        blurLevel={activeBlurLevel}
+        onBlurLevelChange={applyBlurLevel}
         status={status}
         actions={actions}
       />
@@ -1424,7 +1617,14 @@ export default function Editor({
             scaleY={fitScale}
             onMouseDown={onStageMouseDown}
             onContextMenu={onStageContextMenu}
-            style={{ cursor: tool === "select" ? "default" : "crosshair" }}
+            style={{
+              cursor:
+                cropping && cropBoxHovered
+                  ? "move"
+                  : tool === "select"
+                    ? "default"
+                    : "crosshair",
+            }}
           >
             {/* The crop offset lives here, so every annotation coordinate stays
                 in unchanged image-pixel space. */}
@@ -1614,6 +1814,7 @@ export default function Editor({
                         }
                         externalImage={externalImages.get(annotation.id)}
                         draggable={draggableNow}
+                        strokeScale={1 / fitScale}
                         onChange={(patch) => update(annotation.id, patch)}
                       />
                     );
@@ -1635,6 +1836,8 @@ export default function Editor({
                         fill={cropping ? "rgba(255,255,255,0.001)" : undefined}
                         listening={cropping}
                         draggable={cropping}
+                        onMouseEnter={() => setCropBoxHovered(true)}
+                        onMouseLeave={() => setCropBoxHovered(false)}
                         onDragEnd={(event) =>
                           update(annotation.id, { x: event.target.x(), y: event.target.y() })
                         }
@@ -1741,15 +1944,16 @@ export default function Editor({
                 />
               )}
 
-              {draft && ["rect", "blur", "crop", "cut", "ocr", "text"].includes(draft.tool) && (
-                <Rect
-                  {...draftBounds(draft)}
-                  stroke={ACCENT}
-                  strokeWidth={strokeWidth / 2}
-                  dash={[6 * unit, 4 * unit]}
-                  listening={false}
-                />
-              )}
+              {draft &&
+                ["rect", "blur", "crop", "cut", "ocr", "scan", "text"].includes(draft.tool) && (
+                  <Rect
+                    {...draftBounds(draft)}
+                    stroke={ACCENT}
+                    strokeWidth={strokeWidth / 2}
+                    dash={[6 * unit, 4 * unit]}
+                    listening={false}
+                  />
+                )}
 
               {/* Highlight previews as what it will be - the live tint - so the
                   area it covers is visible as you drag, with a dashed edge to
@@ -1845,14 +2049,17 @@ export default function Editor({
               }}
             />
           )}
+
         </div>
       </div>
 
-      {foundText && (
+      {found && (
         <TextResultDialog
-          lines={foundText}
+          lines={found.lines}
+          title={found.title}
+          hint={found.hint}
           onCopy={(text) => writeText(text)}
-          onClose={() => setFoundText(null)}
+          onClose={() => setFound(null)}
         />
       )}
 

@@ -6,9 +6,11 @@ import {
   ArrowIcon,
   BlurIcon,
   BoxIcon,
+  CheckIcon,
   HighlightIcon,
   CircleIcon,
   CropToolIcon,
+  CrossIcon,
   CutIcon,
   DropletIcon,
   ExpandIcon,
@@ -17,12 +19,13 @@ import {
   MosaicIcon,
   PlusIcon,
   RedoIcon,
+  ScanIcon,
   SelectIcon,
   StepIcon,
   TextIcon,
   UndoIcon,
 } from "../lib/icons";
-import { FONT_SIZES, type Annotation, type Tool } from "../lib/types";
+import { BLUR_LEVEL_MAX, BLUR_LEVEL_MIN, FONT_SIZES, type Annotation, type Tool } from "../lib/types";
 
 const TOOLS: {
   tool: Tool;
@@ -41,6 +44,7 @@ const TOOLS: {
   { tool: "crop", label: "Crop", hint: "C", Icon: CropToolIcon },
   { tool: "cut", label: "Cut", hint: "X", Icon: CutIcon },
   { tool: "ocr", label: "Copy text", hint: "G", Icon: OcrIcon },
+  { tool: "scan", label: "Scan code", hint: "Q", Icon: ScanIcon },
 ];
 
 interface Props {
@@ -62,8 +66,16 @@ interface Props {
   fontSize: number;
   onFontSizeChange: (size: number) => void;
   onResetCrop: () => void;
+  onApplyCrop: () => void;
+  onCancelCrop: () => void;
   onReorderStep: (delta: -1 | 1) => void;
+  /** The digit the selected badge currently shows, override or not. */
+  stepNumber?: number;
+  onStepNumberChange: (value: number | null) => void;
   onToggleBlurMode: () => void;
+  /** The selected blur/pixelate region's strength, as a plain 1-100 level. */
+  blurLevel: number;
+  onBlurLevelChange: (level: number) => void;
   status: string | null;
   /** Pinned to the far right, after the status text. */
   actions: ReactNode;
@@ -86,8 +98,14 @@ export default function Toolbar({
   fontSize,
   onFontSizeChange,
   onResetCrop,
+  onApplyCrop,
+  onCancelCrop,
   onReorderStep,
+  stepNumber,
+  onStepNumberChange,
   onToggleBlurMode,
+  blurLevel,
+  onBlurLevelChange,
   status,
   actions,
 }: Props) {
@@ -144,8 +162,14 @@ export default function Toolbar({
         })}
       </div>
 
-      {/* Contextual controls, shown only for what is actually selected. */}
-      {hasCrop && (
+      {/* Contextual controls, shown only for what is actually selected.
+
+          Hidden while cropping, where it would sit next to Cancel meaning
+          something confusingly close to it: Reset discards the crop entirely
+          and shows the whole image, Cancel puts back the crop that was there
+          before crop mode opened. Two buttons a step apart that both look like
+          "undo this" is worse than making Reset wait until the mode is done. */}
+      {hasCrop && tool !== "crop" && (
         <div className="btn-group">
           <button
             type="button"
@@ -155,6 +179,30 @@ export default function Toolbar({
             aria-label="Reset crop"
           >
             <ExpandIcon />
+          </button>
+        </div>
+      )}
+
+      {/* Crop is drawn, then confirmed - like Photos, not applied the instant
+          the mouse comes up. These live here rather than floating over the
+          picture because crop is a judgement about where the edges fall, and a
+          bar hovering over the bottom of the image covers the very thing being
+          judged. The toolbar is also at its emptiest in this mode: no colour,
+          font, step or blur group applies to a crop box. */}
+      {tool === "crop" && hasCrop && (
+        <div className="btn-group">
+          <button type="button" className="btn" onClick={onCancelCrop} title="Cancel crop (Esc)">
+            <CrossIcon />
+            <span>Cancel</span>
+          </button>
+          <button
+            type="button"
+            className="btn primary"
+            onClick={onApplyCrop}
+            title="Apply crop (Enter)"
+          >
+            <CheckIcon />
+            <span>Apply</span>
           </button>
         </div>
       )}
@@ -205,7 +253,27 @@ export default function Toolbar({
           >
             <MinusIcon />
           </button>
-          <span className="btn-group-label">Number</span>
+          {/* An anchor, not a label: typing a value restarts the count from
+              here, and the badges after it keep counting on from it. Clearing
+              the field - or typing the number already showing - removes the
+              override, going back to plain array order. */}
+          <input
+            type="number"
+            className="step-number-input"
+            value={stepNumber ?? ""}
+            min={1}
+            onChange={(event) => {
+              const raw = event.target.value;
+              if (raw === "") {
+                onStepNumberChange(null);
+                return;
+              }
+              const value = Number(raw);
+              if (!Number.isNaN(value)) onStepNumberChange(value);
+            }}
+            title="Set this badge's number - later badges keep counting on from it"
+            aria-label="Badge number"
+          />
           <button
             type="button"
             className="btn icon-only"
@@ -228,6 +296,17 @@ export default function Toolbar({
             {selected.mode === "blur" ? <DropletIcon /> : <MosaicIcon />}
             <span>{selected.mode === "blur" ? "Blur" : "Pixelate"}</span>
           </button>
+          <input
+            type="range"
+            className="blur-level-slider"
+            min={BLUR_LEVEL_MIN}
+            max={BLUR_LEVEL_MAX}
+            value={blurLevel}
+            onChange={(event) => onBlurLevelChange(Number(event.target.value))}
+            title="Blur/pixelate strength"
+            aria-label="Blur strength"
+          />
+          <span className="btn-group-label blur-level-value">{blurLevel}</span>
         </div>
       )}
 

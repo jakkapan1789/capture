@@ -3,23 +3,30 @@ import { useEffect, useRef, useState } from "react";
 import { CopyIcon } from "../lib/icons";
 
 /**
- * The text OCR found, shown before it goes anywhere.
+ * What was read out of the picture - OCR text or a scanned code - shown before
+ * it goes anywhere.
  *
  * Recognition is good but not perfect - a stray character, a misread heading -
  * so handing the result straight to the clipboard means the mistake is only
  * discovered after pasting it somewhere. Showing it first makes the result
- * something to check and correct rather than something to trust.
+ * something to check and correct rather than something to trust. That argument
+ * holds harder for a scanned code, whose payload is usually about to be pasted
+ * somewhere that acts on it.
  *
  * The text is editable for that reason: Copy sends whatever is in the box, not
  * whatever the engine said.
  */
 interface Props {
   lines: string[];
+  /** Names what was found, since the same dialog serves text and codes. */
+  title: string;
+  /** Sits under the box until a copy replaces it with the confirmation. */
+  hint: string;
   onCopy: (text: string) => Promise<void>;
   onClose: () => void;
 }
 
-export default function TextResultDialog({ lines, onCopy, onClose }: Props) {
+export default function TextResultDialog({ lines, title, hint, onCopy, onClose }: Props) {
   const [text, setText] = useState(() => lines.join("\n"));
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -56,9 +63,9 @@ export default function TextResultDialog({ lines, onCopy, onClose }: Props) {
 
   return (
     <div className="modal-backdrop">
-      <div className="modal" role="dialog" aria-modal="true" aria-label="Recognised text">
+      <div className="modal" role="dialog" aria-modal="true" aria-label={title}>
         <header className="modal-header">
-          <h2>Text found</h2>
+          <h2>{title}</h2>
           <button type="button" className="modal-close" onClick={onClose} title="Close">
             &times;
           </button>
@@ -70,7 +77,7 @@ export default function TextResultDialog({ lines, onCopy, onClose }: Props) {
           value={text}
           onChange={(event) => setText(event.target.value)}
           spellCheck={false}
-          aria-label="Recognised text, editable before copying"
+          aria-label={`${title}, editable before copying`}
         />
 
         {/* Fixed-height slot, so the dialog does not resize when the confirmation
@@ -79,11 +86,7 @@ export default function TextResultDialog({ lines, onCopy, onClose }: Props) {
           {error ? (
             <p className="setting-error">{error}</p>
           ) : (
-            <p className="setting-hint">
-              {copied
-                ? "Copied to clipboard"
-                : `${lines.length} ${lines.length === 1 ? "line" : "lines"} — edit before copying if anything is wrong`}
-            </p>
+            <p className="setting-hint">{copied ? "Copied to clipboard" : hint}</p>
           )}
         </div>
 

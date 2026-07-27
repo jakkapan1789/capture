@@ -208,6 +208,39 @@ text land near 0.30 ("WURe CK"). The threshold sits in the gap between them.
 Recognition runs on a blocking thread: ~100ms would otherwise stall the event
 loop that is drawing the selection the user just made.
 
+## Scanning a barcode is the mirror image of that decision
+
+The Scan tool drags a region exactly like OCR, rasterises it through the same
+`rasterizeRegion` for the same privacy reason, and shows the payload in the same
+review dialog. Everything below the surface is the opposite.
+
+**It lives in the frontend, not in Rust.** The OCR argument - "call what the OS
+already ships, bundle nothing" - has no Windows counterpart for barcodes.
+`Windows.Media.Ocr` has no equivalent that decodes a symbol out of a bitmap;
+`Windows.Devices.PointOfService` drives scanner hardware and camera profiles, not
+images in hand. macOS does offer `VNDetectBarcodesRequest`, but taking it would
+buy a platform split whose Windows half still has to bundle a decoder - two
+implementations to maintain and verify for one feature.
+
+Since a decoder must be bundled either way, it is bundled where the pixels
+already are. `zxing-wasm` decodes straight from the canvas's `ImageData`: no IPC
+hop, no PNG encode, no capability, and - the point - **no platform-specific code
+at all**, so there is nothing here that behaves differently on Windows.
+
+**The wasm must be located locally.** `zxing-wasm` defaults to resolving its own
+`.wasm` to a jsDelivr URL at runtime. Left alone, scanning would fail on any
+machine that is offline, and an app whose premise is that screenshots never leave
+the machine would be calling out to a CDN to open one. `src/lib/barcode.ts`
+imports the file with Vite's `?url` and overrides `locateFile`; verified in a
+headless-Chrome harness that throws on any request containing `jsdelivr` and
+still decodes, having fetched only `/assets/zxing_reader-*.wasm`.
+
+The module is loaded with a dynamic `import()`, so the ~37KB of glue and the
+~1MB of wasm stay off the editor's startup path - most sessions never scan
+anything. `tryHarder` is on: a capture is one sharp, square-on frame rather than
+a camera feed, so the slow path costs one decode and buys codes that are small
+on screen or sitting on a tinted background.
+
 ## A cut is not committed until it is moved
 
 A cut-out carries no drop shadow at all. It is a piece of the capture that has
@@ -419,6 +452,57 @@ per-pixel cost more than the encode saved.
 screenshot usefully but cost 3-10x the encode time, and the capture is written
 while the user is waiting to annotate it.
 
+## A shape with fill, stroke and a shadow costs a whole buffer canvas
+
+Resizing the window redraws the content layer on every frame, so anything that
+is expensive *per shape per draw* turns a drag into a slideshow. One thing is,
+and it is not obvious from the shape files: `Shape._useBufferCanvas` in Konva
+returns true when a node has **fill and stroke and a shadow**, and such a node is
+then drawn into a stage-sized offscreen canvas which is cleared and composited
+on every draw.
+
+A Konva `Arrow` is all three at once - the shaft is a stroke, the head is a fill,
+and both carry the drop shadow - and so is the step badge's circle. Measured in
+the headless harness by dragging the window through 30 sizes over ~2 seconds
+with 24 annotations of one kind on screen:
+
+| on screen | blocked (long tasks) | worst frame |
+|---|---|---|
+| 24 arrows, before | 9,401ms | 483ms |
+| 24 step badges, before | 9,537ms | 517ms |
+| 24 rects or 24 text labels | 0ms | 18ms |
+| the mixed 27-annotation capture, before | 3,283ms | 267ms |
+| every one of those, after | **0ms** | **18ms** |
+
+Rects and text labels cost nothing because they have no fill *and* stroke *and*
+shadow between them - which is what identified the condition rather than
+"annotations are slow".
+
+The fix differs per shape because the obvious escapes both cost something
+visible, checked against magnified before/after screenshots:
+
+- `perfectDrawEnabled={false}` renders the **arrowhead hollow**.
+- `shadowForStrokeEnabled={false}` drops the **shaft's** shadow, since the shaft
+  is the stroke.
+
+So the arrow is drawn as two nodes - a stroke-only `Line` for the shaft and a
+fill-only `Arrow` for the head - and neither meets the condition while both keep
+their shadow. Within the stage area the result differs from the old rendering by
+a mean of 1/255 and a worst of 38/255, at the edge of the head. The step badge's
+circle takes `shadowForStrokeEnabled={false}` instead: its stroke is a thin white
+ring inside the shadow the fill already casts, and the before/after crops are
+indistinguishable.
+
+Two things measured on the same harness are **not** worth optimising, recorded
+so they are not chased again:
+
+- **Switching captures costs ~55ms** end to end, of which ~15ms is decoding the
+  PNG. Opening the editor from empty is ~41ms.
+- **The first capture opened in a session costs ~385ms**, and it is a
+  once-per-session warm-up rather than the lazy chunk: preloading the editor
+  module during idle - verified as evaluated by `window.Konva` existing before
+  the click - moved the number by nothing, so that preload was removed again.
+
 ## Thumbnails must not be square
 
 `imageops::thumbnail` resizes to *exactly* the dimensions given - it does not
@@ -560,6 +644,9 @@ badges' slots in the annotation array and the digits follow.
   it returns is a different type than the one we crop and encode with.
 - `tauri` needs `image-png` (clipboard) and `macos-private-api` (transparent
   overlay window).
+- **`zxing-wasm` is imported as `zxing-wasm/reader`, never the `full` build.**
+  `full` bundles the writer as well, doubling the wasm for an encoder nothing
+  here calls. Its `locateFile` must stay overridden — see the scanning section.
 
 ## Status
 

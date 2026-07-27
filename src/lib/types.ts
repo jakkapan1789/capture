@@ -14,6 +14,7 @@
 export type Tool =
   | "select"
   | "ocr"
+  | "scan"
   | "arrow"
   | "rect"
   | "highlight"
@@ -116,14 +117,25 @@ export interface TextAnnotation extends BaseAnnotation {
 }
 
 /**
- * A numbered badge. Note there is no `number` field: the displayed digit is derived
- * from the badge's position among the other step annotations, which is what makes
+ * A numbered badge. The displayed digit is derived from the badge's position
+ * among the other step annotations (see `stepNumbers`), which is what makes
  * deleting or reordering renumber the rest for free.
  */
 export interface StepAnnotation extends BaseAnnotation {
   type: "step";
   radius: number;
   fill: string;
+  /**
+   * An anchor for the running count, not a stored label.
+   *
+   * Absent, this badge is just "one more than the previous one" like every
+   * other. Set, the count restarts from this value at this badge and keeps
+   * incrementing from there for the ones after it - which is what lets a
+   * presentation that continues on a later page pick up at, say, 3 without
+   * three invisible badges before it. Deleting or reordering still renumbers
+   * everything else around it exactly as before.
+   */
+  number?: number;
 }
 
 export interface BlurAnnotation extends BaseAnnotation {
@@ -273,6 +285,29 @@ export const DEFAULT_FONT_SIZE = 16;
 
 export const FONT_SIZES = [12, 14, 16, 20, 24, 32, 48, 64];
 
+/** Bounds of the blur/pixelate strength slider - a plain, unitless 1-100 scale. */
+export const BLUR_LEVEL_MIN = 1;
+export const BLUR_LEVEL_MAX = 100;
+
+/**
+ * `BlurAnnotation.strength` stays in image pixels - see that field - so a
+ * capture saved before this slider existed keeps rendering exactly as it did.
+ * These two helpers are the one place that converts between it and the plain
+ * 1-100 level the toolbar shows, in both directions.
+ *
+ * `unit * 0.6` is chosen so level 20 reproduces the old fixed default of
+ * `12 * unit`.
+ */
+export function blurStrength(level: number, unit: number): number {
+  return level * unit * 0.6;
+}
+
+/** The inverse of `blurStrength`, for showing a stored value back on the slider. */
+export function blurLevel(strength: number, unit: number): number {
+  const level = Math.round(strength / (unit * 0.6));
+  return Math.min(BLUR_LEVEL_MAX, Math.max(BLUR_LEVEL_MIN, level));
+}
+
 /** Which field carries an annotation's colour, or null if it has none. */
 function colorField(annotation: Annotation): "stroke" | "fill" | null {
   switch (annotation.type) {
@@ -308,13 +343,19 @@ export function createId(): string {
  * Badge numbers, keyed by annotation id.
  *
  * Derived from array order rather than stored, so removing the second of five
- * badges leaves 1-2-3-4 rather than a gap.
+ * badges leaves 1-2-3-4 rather than a gap. A badge's own `number`, when set,
+ * restarts the running count at that badge rather than replacing the
+ * derivation entirely - so the badges after it still shift down for free when
+ * something earlier is deleted.
  */
 export function stepNumbers(annotations: Annotation[]): Map<string, number> {
   const numbers = new Map<string, number>();
   let next = 1;
   for (const annotation of annotations) {
-    if (annotation.type === "step") numbers.set(annotation.id, next++);
+    if (annotation.type !== "step") continue;
+    if (annotation.number !== undefined) next = annotation.number;
+    numbers.set(annotation.id, next);
+    next += 1;
   }
   return numbers;
 }
