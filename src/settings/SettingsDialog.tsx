@@ -45,7 +45,15 @@ export default function SettingsDialog({ onClose, onShowAbout, onSettingsChange 
    * limit only after failing - the one case you cannot fix by pressing more.
    */
   const [liveIssue, setLiveIssue] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
+  /**
+   * Which async operation is in flight, if any.
+   *
+   * A single shared `saving` boolean meant every control disabled on every
+   * write - toggling auto-copy would flash "Reset to default" and "Disable"
+   * even though neither is touched by that request. Naming which group is
+   * busy lets each control disable only for the operation that concerns it.
+   */
+  const [busy, setBusy] = useState<"hotkey" | "preference" | null>(null);
 
   /**
    * Record a settings view, in the one place every read and write funnels
@@ -75,21 +83,21 @@ export default function SettingsDialog({ onClose, onShowAbout, onSettingsChange 
 
   const setPreference = useCallback(
     async (patch: PreferencesPatch) => {
-      setSaving(true);
+      setBusy("preference");
       setError(null);
       try {
         applyView(await updatePreferences(patch));
       } catch (cause) {
         setError(String(cause));
       } finally {
-        setSaving(false);
+        setBusy(null);
       }
     },
     [applyView],
   );
 
   const commit = useCallback(async (accelerator: string | null) => {
-    setSaving(true);
+    setBusy("hotkey");
     setError(null);
     try {
       applyView(await setCaptureHotkey(accelerator));
@@ -98,7 +106,7 @@ export default function SettingsDialog({ onClose, onShowAbout, onSettingsChange 
       // is still live - say so rather than leaving the user guessing.
       setError(String(cause));
     } finally {
-      setSaving(false);
+      setBusy(null);
       setRecording(false);
       setHeld("");
     }
@@ -253,7 +261,7 @@ export default function SettingsDialog({ onClose, onShowAbout, onSettingsChange 
                 setRecording(true);
                 setHeld("");
               }}
-              disabled={saving}
+              disabled={busy === "hotkey"}
               title={
                 hotkey
                   ? `${formatAccelerator(hotkey)} - click, then hold the new combination and let go`
@@ -292,7 +300,7 @@ export default function SettingsDialog({ onClose, onShowAbout, onSettingsChange 
             <button
               type="button"
               className="btn"
-              disabled={saving || !settings || hotkey === settings.defaultHotkey}
+              disabled={busy === "hotkey" || !settings || hotkey === settings.defaultHotkey}
               onClick={() => settings && void commit(settings.defaultHotkey)}
             >
               Reset to default
@@ -300,7 +308,7 @@ export default function SettingsDialog({ onClose, onShowAbout, onSettingsChange 
             <button
               type="button"
               className="btn"
-              disabled={saving || !hotkey}
+              disabled={busy === "hotkey" || !hotkey}
               onClick={() => void commit(null)}
             >
               Disable
@@ -320,7 +328,7 @@ export default function SettingsDialog({ onClose, onShowAbout, onSettingsChange 
             <Toggle
               label="Copy every new capture to the clipboard"
               checked={settings?.autoCopyToClipboard ?? false}
-              disabled={saving || !settings}
+              disabled={busy === "preference" || !settings}
               onChange={(checked) => void setPreference({ autoCopyToClipboard: checked })}
             />
           </div>
