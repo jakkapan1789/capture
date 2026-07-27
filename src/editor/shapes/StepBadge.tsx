@@ -42,6 +42,7 @@ export default function StepBadge({
         shadowColor="#000000"
         shadowBlur={radius * 0.4}
         shadowOpacity={0.35}
+        shadowForStrokeEnabled={false}
       />
       <Text
         text={String(number)}

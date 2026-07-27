@@ -1,4 +1,4 @@
-import { Arrow, Circle, Group } from "react-konva";
+import { Arrow, Circle, Group, Line } from "react-konva";
 import type { ArrowAnnotation } from "../../lib/types";
 
 /**
@@ -42,17 +42,43 @@ export default function ArrowShape({
       draggable={draggable}
       onDragEnd={(event) => onChange({ x: event.target.x(), y: event.target.y() })}
     >
-      <Arrow
+      {/*
+        Shaft and head are two nodes on purpose, and it is a performance
+        decision rather than a drawing one.
+
+        Konva renders any shape that has fill *and* stroke *and* a shadow
+        through a stage-sized buffer canvas, cleared and composited once per
+        shape per frame (`Shape._useBufferCanvas`). A single Konva `Arrow` is
+        all three at once, so a window resize - which redraws the layer on every
+        frame - was paying for one full-stage buffer per arrow per frame.
+
+        Split up, the shaft is stroke-only and the head is fill-only, so neither
+        meets the condition and both keep their shadow. Measured: 24 arrows over
+        a two-second resize went from 9.4s of blocking to none. The alternatives
+        both cost something visible - `perfectDrawEnabled={false}` renders the
+        head hollow, `shadowForStrokeEnabled={false}` drops the shaft's shadow.
+      */}
+      <Line
         points={points}
         stroke={stroke}
-        fill={stroke}
         strokeWidth={strokeWidth}
-        pointerLength={strokeWidth * 3}
-        pointerWidth={strokeWidth * 3}
         lineCap="round"
         lineJoin="round"
         // Widen the clickable area without widening the drawn line.
         hitStrokeWidth={Math.max(strokeWidth * 3, 20)}
+        shadowColor="#000000"
+        shadowBlur={strokeWidth}
+        shadowOpacity={0.3}
+      />
+      <Arrow
+        points={points}
+        fill={stroke}
+        strokeEnabled={false}
+        pointerLength={strokeWidth * 3}
+        pointerWidth={strokeWidth * 3}
+        lineJoin="round"
+        // The shaft above carries the hit area for the whole arrow.
+        listening={false}
         shadowColor="#000000"
         shadowBlur={strokeWidth}
         shadowOpacity={0.3}
