@@ -33,6 +33,7 @@ import {
   listMonitors,
   loadGalleryItem,
   openRegionOverlay,
+  openScrollOverlay,
   captureFilePath,
   enhanceCapture,
   getSettings,
@@ -43,10 +44,12 @@ import {
 import { loadImageFromBlob } from "./lib/images";
 import type { Annotation } from "./lib/types";
 import RegionOverlay from "./overlay/RegionOverlay";
+import ScrollOutline from "./overlay/ScrollOutline";
 import SettingsDialog from "./settings/SettingsDialog";
 
-/** Both windows load the same bundle; the label decides which app they get. */
+/** Every window loads the same bundle; the label decides which app it gets. */
 const OVERLAY_LABEL = "region-overlay";
+const SCROLL_OUTLINE_LABEL = "scroll-outline";
 
 /**
  * Objects copied with Copy / Cmd+C.
@@ -219,6 +222,14 @@ function CaptureApp() {
     }
   };
 
+  const onCaptureScrolling = async () => {
+    try {
+      await openScrollOverlay();
+    } catch (error) {
+      if (!handledPermission(error)) flash(`Could not start scrolling capture: ${error}`);
+    }
+  };
+
   const onCaptureScreen = async () => {
     try {
       const monitors = await listMonitors();
@@ -383,6 +394,7 @@ function CaptureApp() {
     <CaptureActions
       onCaptureRegion={() => void onCaptureRegion()}
       onCaptureScreen={() => void onCaptureScreen()}
+      onCaptureScrolling={() => void onCaptureScrolling()}
       onOpenSettings={() => setSettingsOpen(true)}
     />
   );
@@ -486,7 +498,9 @@ function CaptureApp() {
 }
 
 export default function App() {
-  const isOverlay = getCurrentWindow().label === OVERLAY_LABEL;
+  const label = getCurrentWindow().label;
+  const isOverlay = label === OVERLAY_LABEL;
+  const isScrollOutline = label === SCROLL_OUTLINE_LABEL;
 
   /**
    * Suppress the webview's own context menu everywhere.
@@ -508,8 +522,43 @@ export default function App() {
 
   useEffect(() => {
     // The overlay window must not paint an opaque background over the screen.
-    document.body.classList.toggle("transparent", isOverlay);
+    document.body.classList.toggle("transparent", isOverlay || isScrollOutline);
+  }, [isOverlay, isScrollOutline]);
+
+  /**
+   * Reveal the main window once it has something to show.
+   *
+   * It is created hidden (`visible: false` in tauri.conf.json). A window shown
+   * at creation is on screen before the webview has painted a single frame, and
+   * with `macOSPrivateApi` on - which the transparent region overlay needs -
+   * that unpainted frame reads as black rather than as the window's background
+   * colour. Waiting is what removes the flash; a splash screen would only have
+   * covered it, and at the cost of a second window to keep in step.
+   *
+   * Two frames, not one: the first fires before the paint that follows this
+   * commit, the second after it. The overlay window is left alone - it manages
+   * its own visibility around a capture.
+   *
+   * Failing to show would leave the app with no window at all, which is far
+   * worse than a flash, so this runs at the top of the tree where nothing above
+   * it can throw first, and there is a backstop in `lib.rs` besides.
+   */
+  useEffect(() => {
+    if (isOverlay) return;
+    let frame = 0;
+    const outer = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        void getCurrentWindow()
+          .show()
+          .catch((error) => console.error("could not show the main window", error));
+      });
+    });
+    return () => {
+      cancelAnimationFrame(outer);
+      cancelAnimationFrame(frame);
+    };
   }, [isOverlay]);
 
+  if (isScrollOutline) return <ScrollOutline />;
   return isOverlay ? <RegionOverlay /> : <CaptureApp />;
 }

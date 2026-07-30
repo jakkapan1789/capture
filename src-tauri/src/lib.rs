@@ -4,7 +4,10 @@ mod commands;
 mod hotkey;
 mod ocr;
 mod settings;
+mod stitch;
 mod storage;
+#[cfg(target_os = "windows")]
+mod window_chrome;
 
 use std::sync::Mutex;
 
@@ -32,6 +35,7 @@ pub fn run() {
             capture: capture::create_capture(),
             recognizer: ocr::create_recognizer(),
             settings: Mutex::new(settings::Settings::default()),
+            scroll: Mutex::new(None),
             pending_frame: Mutex::new(None),
             hid_main_for_region: std::sync::atomic::AtomicBool::new(false),
         })
@@ -53,6 +57,41 @@ pub fn run() {
                 .lock()
                 .expect("settings mutex poisoned during setup") = stored;
 
+            if let Some(window) = app.get_webview_window("main") {
+                // Title carries the version, built from the config rather than
+                // written into it: a literal in `tauri.conf.json` would be a
+                // second place to remember on every release, and the one that
+                // shows on screen is the one nobody would notice had gone stale.
+                let config = app.config();
+                if let Some(name) = config.product_name.clone() {
+                    let title = match config.version.clone() {
+                        Some(version) => format!("{name} {version}"),
+                        None => name,
+                    };
+                    let _ = window.set_title(&title);
+                }
+
+                #[cfg(target_os = "windows")]
+                window_chrome::style_title_bar(&window);
+            }
+
+            // The main window is created hidden and revealed by the frontend
+            // once it has painted, which is what keeps an unpainted black frame
+            // off the screen at startup. If the frontend never gets that far -
+            // a bundle that fails to parse, a throw before the first effect
+            // runs - nothing would ever show it, and the app would look like it
+            // had not launched at all. Show it anyway after a moment: a flash of
+            // empty window is a bad startup, no window is a broken one.
+            let reveal = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                if let Some(window) = reveal.get_webview_window("main") {
+                    if !window.is_visible().unwrap_or(true) {
+                        let _ = window.show();
+                    }
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -61,6 +100,11 @@ pub fn run() {
             commands::close_region_overlay,
             commands::capture_region,
             commands::capture_monitor,
+            commands::open_scroll_overlay,
+            commands::begin_scroll_capture,
+            commands::add_scroll_frame,
+            commands::finish_scroll_capture,
+            commands::cancel_scroll_capture,
             commands::read_capture_image,
             commands::enhance_capture,
             commands::read_capture_thumbnail,

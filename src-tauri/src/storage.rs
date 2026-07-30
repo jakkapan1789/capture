@@ -312,6 +312,45 @@ fn thumb_size(width: u32, height: u32) -> (u32, u32) {
     (scale(width), scale(height))
 }
 
+/// How many captures may share one millisecond before this gives up.
+///
+/// Generous by a wide margin: reaching it would mean a thousand captures landed
+/// inside the same millisecond, which is not a tie to break but a bug elsewhere.
+const MAX_IDS_PER_MILLISECOND: u32 = 1000;
+
+/// An id no capture already on disk is using.
+///
+/// The id used to be `cap-<millis>` alone, which is unique only for as long as
+/// no two captures land in the same millisecond - and the failure when they do
+/// is silent and total: the second capture overwrites the first's PNG,
+/// thumbnail and annotations, and the gallery simply shows one where there
+/// should be two. Nothing in the app takes captures that fast today, but the
+/// delay timer and multi-monitor capture on the roadmap both would, and a burst
+/// of the hotkey can already try.
+///
+/// Uniqueness is settled against the directory rather than against a counter in
+/// memory, so it holds across restarts too - a counter would start again from
+/// zero and collide with what the last run left behind.
+fn unused_id(dir: &Path, created_at: u64) -> Result<String> {
+    let base = format!("cap-{created_at}");
+    if !png_path(dir, &base).exists() {
+        return Ok(base);
+    }
+
+    for n in 1..MAX_IDS_PER_MILLISECOND {
+        let candidate = format!("{base}-{n}");
+        if !png_path(dir, &candidate).exists() {
+            return Ok(candidate);
+        }
+    }
+
+    // Erroring rather than falling back to the base id: a capture that cannot
+    // be told apart from an existing one must not be written over it.
+    Err(anyhow!(
+        "could not find a free capture id for {base} after {MAX_IDS_PER_MILLISECOND} tries"
+    ))
+}
+
 /// Write a fresh capture to the gallery and return its metadata.
 pub fn save_capture(
     dir: &Path,
@@ -323,7 +362,7 @@ pub fn save_capture(
 
     let created_at = now_millis();
     let meta = CaptureMeta {
-        id: format!("cap-{created_at}"),
+        id: unused_id(dir, created_at)?,
         created_at,
         width: image.width(),
         height: image.height(),
@@ -402,7 +441,23 @@ pub fn read_thumb(dir: &Path, id: &str) -> Result<Vec<u8>> {
     read_png(dir, id)
 }
 
+/// Just the metadata out of a stored capture.
+///
+/// Naming only the field the listing wants is not tidiness, it is the listing's
+/// cost. The annotations are the bulk of the file - a marked-up capture carries
+/// dozens of objects - and deserialising into [`GalleryItem`] builds a whole
+/// `serde_json::Value` tree for them, only for it to be dropped on the next
+/// line. Serde walks past a field it has not been told about without allocating
+/// anything for it.
+#[derive(Deserialize)]
+struct StoredMeta {
+    meta: CaptureMeta,
+}
+
 /// All stored captures, newest first.
+///
+/// Called on every refresh of the history strip, which follows every delete and
+/// every new capture, so its cost is paid constantly rather than once.
 pub fn list_items(dir: &Path) -> Result<Vec<CaptureMeta>> {
     if !dir.exists() {
         return Ok(Vec::new());
@@ -415,7 +470,7 @@ pub fn list_items(dir: &Path) -> Result<Vec<CaptureMeta>> {
                 return None;
             }
             let bytes = fs::read(&path).ok()?;
-            let item: GalleryItem = serde_json::from_slice(&bytes).ok()?;
+            let item: StoredMeta = serde_json::from_slice(&bytes).ok()?;
             Some(item.meta)
         })
         .collect();
@@ -605,6 +660,38 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Captures taken in the same millisecond must not overwrite each other.
+    ///
+    /// This is a tight loop on purpose: a tiny image encodes fast enough that
+    /// several land in one millisecond, which is exactly the collision being
+    /// tested. It is also what made an earlier test fail on its fixture ids
+    /// rather than on the behaviour it was about.
+    #[test]
+    fn captures_taken_in_the_same_millisecond_get_their_own_ids() {
+        let dir = std::env::temp_dir().join(format!("capture-ids-{}", now_millis()));
+        let image = RgbaImage::new(4, 4);
+
+        let metas: Vec<CaptureMeta> = (0..40)
+            .map(|_| save_capture(&dir, &image, 1.0, (0.0, 0.0)).unwrap())
+            .collect();
+
+        let unique: HashSet<&str> = metas.iter().map(|meta| meta.id.as_str()).collect();
+        assert_eq!(unique.len(), metas.len(), "every capture needs its own id");
+        assert_eq!(
+            list_items(&dir).unwrap().len(),
+            metas.len(),
+            "every capture should still be in the gallery, not overwritten"
+        );
+
+        // The ids must survive the round trip through a filename.
+        for meta in &metas {
+            assert!(is_valid_id(&meta.id), "{} is not a usable filename", meta.id);
+            assert!(png_path(&dir, &meta.id).exists());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Ids reach this module from the frontend, and a piece id is pasted into a
     /// path just like a capture id is.
     #[test]
@@ -766,6 +853,89 @@ mod tests {
 
         delete_item(&dir, &meta.id).unwrap();
         assert!(list_items(&dir).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What listing and pruning cost as the gallery grows.
+    ///
+    /// Both run far more often than their cost suggests - `list_items` on every
+    /// refresh, which now follows every delete and every new capture, and
+    /// `prune_pieces` on every autosave, i.e. every 600ms while anything is
+    /// being drawn. Ignored, because it writes a few hundred files and times
+    /// them; run it with
+    /// `cargo test --release -- --ignored gallery_cost --nocapture`.
+    #[test]
+    #[ignore]
+    fn gallery_cost_at_scale() {
+        use std::time::Instant;
+
+        let dir = std::env::temp_dir().join(format!("capture-scale-{}", now_millis()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // An annotated capture, not an empty one: the annotations are the bulk
+        // of the JSON, and the point at issue is what listing does with them.
+        let annotations: Vec<serde_json::Value> = (0..30)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("ann-{i}"),
+                    "type": "text",
+                    "x": i * 13,
+                    "y": i * 7,
+                    "text": "A caption of roughly the length people actually type",
+                    "fontSize": 16,
+                    "fill": "#ff3b30",
+                    "background": "#ffffff",
+                })
+            })
+            .collect();
+
+        const CAPTURES: usize = 300;
+        for i in 0..CAPTURES {
+            let id = format!("scale-{i}");
+            fs::write(png_path(&dir, &id), b"png").unwrap();
+            fs::write(thumb_path(&dir, &id), b"jpg").unwrap();
+            let item = serde_json::json!({
+                "meta": {
+                    "id": id,
+                    "createdAt": 1_700_000_000_000u64 + i as u64,
+                    "width": 2880,
+                    "height": 1800,
+                    "scaleFactor": 2.0,
+                    "originX": 0.0,
+                    "originY": 0.0,
+                },
+                "annotations": annotations,
+            });
+            fs::write(json_path(&dir, &id), serde_json::to_vec(&item).unwrap()).unwrap();
+        }
+
+        let started = Instant::now();
+        let listed = list_items(&dir).unwrap();
+        let listing = started.elapsed();
+        assert_eq!(listed.len(), CAPTURES);
+
+        let started = Instant::now();
+        for _ in 0..10 {
+            prune_pieces(&dir, "scale-0", &[]).unwrap();
+        }
+        let pruning = started.elapsed() / 10;
+
+        // What one autosave costs in full: the write plus the prune that
+        // follows it, which together are what sits on the main thread every
+        // 600ms while anything is being drawn.
+        let payload = serde_json::Value::Array(annotations.clone());
+        let started = Instant::now();
+        for _ in 0..10 {
+            save_annotations(&dir, "scale-0", payload.clone()).unwrap();
+            prune_pieces(&dir, "scale-0", &[]).unwrap();
+        }
+        let autosave = started.elapsed() / 10;
+
+        println!(
+            "gallery of {CAPTURES}: list_items {:?}, prune_pieces {:?}, whole autosave {:?}",
+            listing, pruning, autosave
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

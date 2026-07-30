@@ -20,6 +20,14 @@ use crate::storage::{self, CaptureMeta, GalleryItem};
 /// Window label of the fullscreen region-selection overlay.
 pub const OVERLAY_LABEL: &str = "region-overlay";
 pub const MAIN_LABEL: &str = "main";
+/// Draws the outline around the area a scrolling capture is watching.
+///
+/// A window of its own because one window cannot be both. It has to cover the
+/// monitor to draw a frame anywhere on it, and a window covering the monitor
+/// would swallow the very scrolling the capture is waiting for - so it is made
+/// click-through. Click-through applies to the whole window, though, which is
+/// why the Stop button cannot live here and stays in the picker's window.
+pub const SCROLL_OUTLINE_LABEL: &str = "scroll-outline";
 
 /// Emitted after a capture lands in the gallery, so the main window can open it.
 const CAPTURE_CREATED: &str = "capture://created";
@@ -43,10 +51,28 @@ const COMPOSITOR_SETTLE: Duration = Duration::from_millis(320);
 #[cfg(not(target_os = "windows"))]
 const COMPOSITOR_SETTLE: Duration = Duration::from_millis(90);
 
+/// A scrolling capture in progress.
+///
+/// Held in the backend rather than the frontend because the frames never need
+/// to cross the IPC boundary: the UI's whole job is to say "take another one
+/// now", and shipping a few megabytes of pixels each way to add a strip of rows
+/// would cost far more than the capture itself.
+pub struct ScrollCapture {
+    pub stitcher: crate::stitch::Stitcher,
+    /// The rectangle every frame is taken from, in logical virtual-desktop
+    /// coordinates - fixed for the run, because the stitcher can only join
+    /// frames that are the same size and in the same place.
+    pub region: LogicalRegion,
+    pub scale_factor: f32,
+    pub origin: (f64, f64),
+}
+
 pub struct AppState {
     pub capture: Box<dyn ScreenCapture>,
     pub recognizer: Box<dyn TextRecognizer>,
     pub settings: Mutex<Settings>,
+    /// The scrolling capture being built, if one is running.
+    pub scroll: Mutex<Option<ScrollCapture>>,
     /// The screen as it looked the moment the selection overlay opened.
     ///
     /// The region is cut from this rather than grabbed again on mouse-up, so the
@@ -82,39 +108,88 @@ fn to_string_err<T>(result: anyhow::Result<T>) -> Result<T, String> {
     result.map_err(|e| format!("{e:#}"))
 }
 
+/// Run a command's work off the main thread.
+///
+/// A **synchronous** `#[tauri::command]` runs on the main thread, so every file
+/// read, write and trash operation inside one stalls the event loop that is
+/// drawing the UI - which is why `recognize_text` was already written as an
+/// async command around `spawn_blocking`, and why `open_region_overlay` has to
+/// be. The file-backed gallery commands have the same problem in smaller
+/// pieces, paid constantly: listing walks every capture's JSON on every
+/// refresh, a capture open reads a multi-megabyte PNG, and a batch delete hands
+/// a few hundred paths to the Shell and waits.
+///
+/// Writes are **not** routed through here. Two `save_annotations` calls landing
+/// on different pool threads could interleave their `fs::write`s and tear the
+/// file; on the main thread they are strictly ordered, and the annotations are
+/// the one thing in this app that cannot be re-derived.
+async fn off_thread<T, F>(work: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|error| format!("background work did not finish: {error}"))?
+}
+
+/// Product names this app has shipped under, oldest first.
+///
+/// The storage root is named after the product, so renaming the product moves
+/// it. Every name it has ever had has to stay listed here or the library
+/// written under that name becomes unreachable - to the user, indistinguishable
+/// from having lost every capture they ever took.
+const PREVIOUS_PRODUCT_NAMES: &[&str] = &["Capture"];
+
 /// Where everything this app owns lives.
 ///
 /// Named after the product rather than the bundle identifier: Tauri's
 /// `app_data_dir()` returns a folder named after the identifier, which put the
-/// author's name in a path users see. `<data dir>/Capture` is what someone
+/// author's name in a path users see. `<data dir>/FITS Capture` is what someone
 /// browsing their own files would expect to find.
 fn storage_root<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     let name = app
         .config()
         .product_name
         .clone()
-        .unwrap_or_else(|| "Capture".to_string());
+        .unwrap_or_else(|| "FITS Capture".to_string());
 
-    let root = app
+    let data_dir = app
         .path()
         .data_dir()
-        .map_err(|e| format!("could not resolve the data directory: {e}"))?
-        .join(name);
+        .map_err(|e| format!("could not resolve the data directory: {e}"))?;
+    let root = data_dir.join(name);
 
     // Move an existing library over the first time, rather than appearing to
     // have lost everything. Only ever when the new location is still absent, so
     // this can never overwrite anything.
+    //
+    // Two kinds of old location are looked for: the identifier-named folder
+    // Tauri hands out by default, and the folder named after a product name this
+    // app used to have. The second is what a rename needs - without it, changing
+    // the product name silently points the app at an empty directory.
     if !root.exists() {
-        if let Ok(previous) = app.path().app_data_dir() {
-            if previous.exists() && previous != root {
-                if let Err(error) = std::fs::rename(&previous, &root) {
-                    eprintln!(
-                        "could not move {} to {}: {error}",
-                        previous.display(),
-                        root.display()
-                    );
-                }
+        let previous_locations = app
+            .path()
+            .app_data_dir()
+            .into_iter()
+            .chain(PREVIOUS_PRODUCT_NAMES.iter().map(|name| data_dir.join(name)));
+
+        for previous in previous_locations {
+            if !previous.exists() || previous == root {
+                continue;
             }
+            if let Err(error) = std::fs::rename(&previous, &root) {
+                eprintln!(
+                    "could not move {} to {}: {error}",
+                    previous.display(),
+                    root.display()
+                );
+            }
+            // Whether it moved or failed, stop here: on success there is nothing
+            // left to look for, and on failure a second attempt would only move
+            // a different old library on top of the one that just refused.
+            break;
         }
     }
 
@@ -140,6 +215,19 @@ pub fn list_monitors(state: State<'_, AppState>) -> Result<Vec<MonitorInfo>, Str
 ///
 /// Must **not** be called from the main thread: see `open_region_overlay`.
 pub fn show_region_overlay<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    show_overlay(app, false)
+}
+
+/// The same picker, told it is choosing the area for a scrolling capture.
+///
+/// The mode travels in the URL rather than in shared state: the overlay is its
+/// own webview and reads it once at load, so there is nothing to keep in step
+/// and no way for a stale flag to make the next ordinary capture behave oddly.
+pub fn show_scroll_overlay<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    show_overlay(app, true)
+}
+
+fn show_overlay<R: Runtime>(app: &AppHandle<R>, scrolling: bool) -> Result<(), String> {
     // Check before the overlay appears: being asked to drag a region and only
     // then being told it was refused is a waste of the user's time. The hotkey
     // path has no dialog of its own, so surface it on the main window.
@@ -186,7 +274,18 @@ pub fn show_region_overlay<R: Runtime>(app: &AppHandle<R>) -> Result<(), String>
         .map_err(|e| e.to_string())? = Some(frame);
 
 
+    // Set before any of the app's own scripts run, which is what makes it safe
+    // for the overlay to read it once at module scope.
+    //
+    // Not a query string on the URL, which is what this did first and why
+    // scrolling captures silently behaved like ordinary ones: `WebviewUrl::App`
+    // takes a `PathBuf` - "the path portion of an app URL", in Tauri's own words
+    // - so `index.html?scroll=1` is a *filename*, not a page with a query. The
+    // overlay loaded, found no flag, and took the ordinary path.
+    let mode_script = format!("window.__SCROLL_CAPTURE__ = {scrolling};");
+
     let window = WebviewWindowBuilder::new(app, OVERLAY_LABEL, WebviewUrl::App("index.html".into()))
+        .initialization_script(&mode_script)
         .title("Select a region")
         .position(position.x as f64, position.y as f64)
         .inner_size(size.width as f64, size.height as f64)
@@ -403,6 +502,268 @@ fn surface_main_window<R: Runtime>(app: &AppHandle<R>) {
     let _ = main.set_focus();
 }
 
+/* ---------- scrolling capture ---------- */
+
+/// What one frame of a scrolling capture did, for the UI to report.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrollProgress {
+    /// Rows added by this frame. Zero means the picture had not moved.
+    pub added: u32,
+    /// Total height of the image so far, in physical pixels.
+    pub height: u32,
+    /// True when the frames no longer overlapped, so content was skipped. The
+    /// capture keeps going - the user can scroll back - but they should be told.
+    pub lost: bool,
+}
+
+/// Size of the floating bar the picker becomes once the area is chosen.
+const SCROLL_BAR_SIZE: (f64, f64) = (300.0, 56.0);
+/// How far down the monitor the bar sits, matching `.overlay-hint`'s own `top`.
+const SCROLL_BAR_TOP: f64 = 40.0;
+
+/// Where the controls sit: centred at the top of the monitor, always.
+///
+/// The same place the picker's "Drag to select a region" hint was a moment ago,
+/// so the controls appear where the eye already is rather than somewhere new.
+/// Fixed rather than fitted around the area, which is the point: a bar that
+/// moves with the selection is a control the user has to find again each time.
+fn scroll_bar_position(monitor: LogicalRegion) -> (f64, f64) {
+    let (bar_w, _) = SCROLL_BAR_SIZE;
+    (
+        monitor.x + (monitor.width - bar_w) / 2.0,
+        monitor.y + SCROLL_BAR_TOP,
+    )
+}
+
+/// How far outside the captured rectangle the frame sits, in logical pixels.
+///
+/// Outside, not on it. Every pixel the frame covered would be inside the frames
+/// being grabbed, and a line the app drew itself would be stitched down the
+/// finished image as though it had been part of the page.
+const SCROLL_OUTLINE_CLEARANCE: f64 = 3.0;
+
+/// Put a frame around the area a scrolling capture is watching.
+///
+/// Covers the monitor and is click-through, so the scroll it exists to show
+/// still reaches whatever is underneath. The rectangle is handed over in this
+/// window's own coordinates, since only Rust knows where the window sits.
+///
+/// The outline is drawn *outside* the rectangle rather than on it. Anywhere the
+/// outline touched would be inside the frames being grabbed, and a line the app
+/// drew itself would be stitched down the finished image as if it had been part
+/// of the page.
+fn show_scroll_outline<R: Runtime>(app: &AppHandle<R>, region: LogicalRegion) -> Result<(), String> {
+    if app.get_webview_window(SCROLL_OUTLINE_LABEL).is_some() {
+        return Ok(());
+    }
+
+    let outline = WebviewWindowBuilder::new(
+        app,
+        SCROLL_OUTLINE_LABEL,
+        WebviewUrl::App("index.html".into()),
+    )
+    .title("Scrolling capture")
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    // Never takes focus: the window the user is scrolling has to keep it, or
+    // the wheel and the keyboard go somewhere they were not aimed.
+    .focused(false)
+    .build()
+    .map_err(|e| e.to_string())?;
+
+    // The window *is* the frame, placed straight from the same rectangle the
+    // frames are grabbed from.
+    //
+    // It covered the whole monitor at first, with the rectangle passed down to
+    // be drawn at the right place inside it - and that meant translating
+    // virtual-desktop coordinates into the window's own CSS pixels, which is
+    // exactly the kind of conversion this codebase keeps to one place for a
+    // reason. It came out misaligned. There is nothing to convert if the window
+    // is the rectangle: if the capture is in the right place, so is the outline,
+    // because both are the same numbers.
+    let _ = outline.set_position(tauri::LogicalPosition::new(
+        region.x - SCROLL_OUTLINE_CLEARANCE,
+        region.y - SCROLL_OUTLINE_CLEARANCE,
+    ));
+    let _ = outline.set_size(tauri::LogicalSize::new(
+        region.width + SCROLL_OUTLINE_CLEARANCE * 2.0,
+        region.height + SCROLL_OUTLINE_CLEARANCE * 2.0,
+    ));
+    outline
+        .set_ignore_cursor_events(true)
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+/// Start a scrolling capture of `region`, taking the first frame now.
+///
+/// The user scrolls by hand and the frontend asks for a frame every so often;
+/// see `add_scroll_frame`. Driving the scroll ourselves would need synthetic
+/// input, which on macOS means an Accessibility grant most people never give.
+///
+/// `region` arrives in the picker window's own coordinates, so it is shifted by
+/// that window's origin exactly as `capture_region` does. The picker is then
+/// shrunk to the controls bar and moved clear of the area, and the compositor is
+/// given time to finish before the first frame - unlike an ordinary region
+/// capture, this one cannot be cut from a frame taken beforehand, because the
+/// whole point is to watch the screen change.
+#[tauri::command]
+pub async fn begin_scroll_capture<R: Runtime>(
+    app: AppHandle<R>,
+    window: Window<R>,
+    region: LogicalRegion,
+) -> Result<(), String> {
+    permission::ensure()?;
+
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let origin = window.outer_position().map_err(|e| e.to_string())?;
+    let virtual_region = LogicalRegion {
+        x: origin.x as f64 / scale + region.x,
+        y: origin.y as f64 / scale + region.y,
+        width: region.width,
+        height: region.height,
+    };
+
+    if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
+        let monitor = overlay
+            .current_monitor()
+            .ok()
+            .flatten()
+            .ok_or_else(|| "no monitor available for the scrolling capture".to_string())?;
+        let monitor_area = LogicalRegion {
+            x: monitor.position().x as f64 / scale,
+            y: monitor.position().y as f64 / scale,
+            width: monitor.size().width as f64 / scale,
+            height: monitor.size().height as f64 / scale,
+        };
+
+        show_scroll_outline(&app, virtual_region)?;
+
+        let (x, y) = scroll_bar_position(monitor_area);
+        let _ = overlay.set_size(tauri::LogicalSize::new(SCROLL_BAR_SIZE.0, SCROLL_BAR_SIZE.1));
+        let _ = overlay.set_position(tauri::LogicalPosition::new(x, y));
+    }
+
+    // The picker filled the screen a moment ago; grabbing before the compositor
+    // has finished shrinking it would put the dimming in the first frame, and
+    // the first frame is the one every later offset is measured against.
+    drain_main_thread_blocking(&app);
+    tokio::time::sleep(COMPOSITOR_SETTLE).await;
+
+    off_thread(move || {
+        let state = app.state::<AppState>();
+        let first = to_string_err(state.capture.capture_region(virtual_region))?;
+
+        let stitcher = to_string_err(crate::stitch::Stitcher::new(first.image))?;
+        *state.scroll.lock().map_err(|e| e.to_string())? = Some(ScrollCapture {
+            stitcher,
+            region: virtual_region,
+            scale_factor: first.scale_factor,
+            origin: first.origin,
+        });
+        Ok(())
+    })
+    .await
+}
+
+/// Open the picker in scrolling mode.
+#[tauri::command]
+pub async fn open_scroll_overlay<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    show_scroll_overlay(&app)
+}
+
+/// Take another frame of the running scrolling capture and join it on.
+#[tauri::command]
+pub async fn add_scroll_frame<R: Runtime>(app: AppHandle<R>) -> Result<ScrollProgress, String> {
+    off_thread(move || {
+        let state = app.state::<AppState>();
+        let mut guard = state.scroll.lock().map_err(|e| e.to_string())?;
+        let running = guard
+            .as_mut()
+            .ok_or_else(|| "no scrolling capture is running".to_string())?;
+
+        let frame = to_string_err(state.capture.capture_region(running.region))?;
+        let advance = to_string_err(running.stitcher.push(frame.image))?;
+
+        Ok(match advance {
+            crate::stitch::Advance::Added(rows) => ScrollProgress {
+                added: rows,
+                height: running.stitcher.height(),
+                lost: false,
+            },
+            crate::stitch::Advance::Unchanged => ScrollProgress {
+                added: 0,
+                height: running.stitcher.height(),
+                lost: false,
+            },
+            crate::stitch::Advance::Lost => ScrollProgress {
+                added: 0,
+                height: running.stitcher.height(),
+                lost: true,
+            },
+        })
+    })
+    .await
+}
+
+/// Finish the scrolling capture and file the tall image as a capture of its own.
+#[tauri::command]
+pub async fn finish_scroll_capture<R: Runtime>(app: AppHandle<R>) -> Result<CaptureMeta, String> {
+    close_scroll_windows(&app);
+
+    let handle = app.clone();
+    let capture = off_thread(move || {
+        let state = handle.state::<AppState>();
+        let running = state
+            .scroll
+            .lock()
+            .map_err(|e| e.to_string())?
+            .take()
+            .ok_or_else(|| "no scrolling capture is running".to_string())?;
+
+        let image = to_string_err(running.stitcher.finish())?;
+        Ok(crate::capture::Capture {
+            image,
+            scale_factor: running.scale_factor,
+            origin: running.origin,
+        })
+    })
+    .await?;
+
+    finish_capture(&app, capture)
+}
+
+/// Throw away a scrolling capture without saving anything.
+///
+/// Gives the main window back the way a cancelled region capture does - it was
+/// hidden when the picker opened, and nothing else would return it.
+#[tauri::command]
+pub fn cancel_scroll_capture<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    *app.state::<AppState>()
+        .scroll
+        .lock()
+        .map_err(|e| e.to_string())? = None;
+
+    close_scroll_windows(&app);
+    restore_main_for_region(&app);
+    Ok(())
+}
+
+/// Take down both windows a scrolling capture puts on screen.
+fn close_scroll_windows<R: Runtime>(app: &AppHandle<R>) {
+    for label in [OVERLAY_LABEL, SCROLL_OUTLINE_LABEL] {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.close();
+        }
+    }
+}
+
 /// Save a fresh capture, surface the main window, and announce it.
 fn finish_capture<R: Runtime>(
     app: &AppHandle<R>,
@@ -430,21 +791,27 @@ fn finish_capture<R: Runtime>(
 /// Returns [`tauri::ipc::Response`] so the bytes arrive as an `ArrayBuffer` instead
 /// of being inflated into a JSON array of numbers.
 #[tauri::command]
-pub fn read_capture_image<R: Runtime>(
+pub async fn read_capture_image<R: Runtime>(
     app: AppHandle<R>,
     id: String,
 ) -> Result<tauri::ipc::Response, String> {
-    let dir = gallery_dir(&app)?;
-    to_string_err(storage::read_png(&dir, &id)).map(tauri::ipc::Response::new)
+    off_thread(move || {
+        let dir = gallery_dir(&app)?;
+        to_string_err(storage::read_png(&dir, &id)).map(tauri::ipc::Response::new)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn read_capture_thumbnail<R: Runtime>(
+pub async fn read_capture_thumbnail<R: Runtime>(
     app: AppHandle<R>,
     id: String,
 ) -> Result<tauri::ipc::Response, String> {
-    let dir = gallery_dir(&app)?;
-    to_string_err(storage::read_thumb(&dir, &id)).map(tauri::ipc::Response::new)
+    off_thread(move || {
+        let dir = gallery_dir(&app)?;
+        to_string_err(storage::read_thumb(&dir, &id)).map(tauri::ipc::Response::new)
+    })
+    .await
 }
 
 /// Persist a cut-out's flattened pixels next to its capture.
@@ -477,13 +844,16 @@ pub fn save_capture_thumbnail<R: Runtime>(
 }
 
 #[tauri::command]
-pub fn read_capture_piece<R: Runtime>(
+pub async fn read_capture_piece<R: Runtime>(
     app: AppHandle<R>,
     id: String,
     piece_id: String,
 ) -> Result<tauri::ipc::Response, String> {
-    let dir = gallery_dir(&app)?;
-    to_string_err(storage::read_piece(&dir, &id, &piece_id)).map(tauri::ipc::Response::new)
+    off_thread(move || {
+        let dir = gallery_dir(&app)?;
+        to_string_err(storage::read_piece(&dir, &id, &piece_id)).map(tauri::ipc::Response::new)
+    })
+    .await
 }
 
 /// Save annotations, and drop any piece file they no longer refer to.
@@ -504,21 +874,33 @@ pub fn save_annotations<R: Runtime>(
 }
 
 #[tauri::command]
-pub fn list_gallery<R: Runtime>(app: AppHandle<R>) -> Result<Vec<CaptureMeta>, String> {
-    let dir = gallery_dir(&app)?;
-    to_string_err(storage::list_items(&dir))
+pub async fn list_gallery<R: Runtime>(app: AppHandle<R>) -> Result<Vec<CaptureMeta>, String> {
+    off_thread(move || {
+        let dir = gallery_dir(&app)?;
+        to_string_err(storage::list_items(&dir))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn load_gallery_item<R: Runtime>(app: AppHandle<R>, id: String) -> Result<GalleryItem, String> {
-    let dir = gallery_dir(&app)?;
-    to_string_err(storage::load_item(&dir, &id))
+pub async fn load_gallery_item<R: Runtime>(
+    app: AppHandle<R>,
+    id: String,
+) -> Result<GalleryItem, String> {
+    off_thread(move || {
+        let dir = gallery_dir(&app)?;
+        to_string_err(storage::load_item(&dir, &id))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn delete_gallery_item<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), String> {
-    let dir = gallery_dir(&app)?;
-    to_string_err(storage::delete_item(&dir, &id))
+pub async fn delete_gallery_item<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), String> {
+    off_thread(move || {
+        let dir = gallery_dir(&app)?;
+        to_string_err(storage::delete_item(&dir, &id))
+    })
+    .await
 }
 
 /// Delete several captures at once.
@@ -532,27 +914,30 @@ pub fn delete_gallery_item<R: Runtime>(app: AppHandle<R>, id: String) -> Result<
 /// failure that can be told apart before touching the disk, and the rest of a
 /// cleanup must not be stranded by it.
 #[tauri::command]
-pub fn delete_gallery_items<R: Runtime>(
+pub async fn delete_gallery_items<R: Runtime>(
     app: AppHandle<R>,
     ids: Vec<String>,
 ) -> Result<usize, String> {
-    let dir = gallery_dir(&app)?;
-    let (valid, invalid): (Vec<String>, Vec<String>) =
-        ids.into_iter().partition(|id| storage::is_valid_id(id));
+    off_thread(move || {
+        let dir = gallery_dir(&app)?;
+        let (valid, invalid): (Vec<String>, Vec<String>) =
+            ids.into_iter().partition(|id| storage::is_valid_id(id));
 
-    let targets: Vec<&str> = valid.iter().map(String::as_str).collect();
-    to_string_err(storage::delete_items(&dir, &targets))?;
+        let targets: Vec<&str> = valid.iter().map(String::as_str).collect();
+        to_string_err(storage::delete_items(&dir, &targets))?;
 
-    if invalid.is_empty() {
-        Ok(valid.len())
-    } else {
-        Err(format!(
-            "deleted {} of {}, invalid ids: {}",
-            valid.len(),
-            valid.len() + invalid.len(),
-            invalid.join(", ")
-        ))
-    }
+        if invalid.is_empty() {
+            Ok(valid.len())
+        } else {
+            Err(format!(
+                "deleted {} of {}, invalid ids: {}",
+                valid.len(),
+                valid.len() + invalid.len(),
+                invalid.join(", ")
+            ))
+        }
+    })
+    .await
 }
 
 /// Where a capture's PNG lives on disk, so the UI can reveal it.
@@ -674,7 +1059,7 @@ pub fn app_info<R: Runtime>(app: AppHandle<R>) -> Result<AppInfo, String> {
     let config = app.config();
 
     Ok(AppInfo {
-        name: config.product_name.clone().unwrap_or_else(|| "Capture".into()),
+        name: config.product_name.clone().unwrap_or_else(|| "FITS Capture".into()),
         version: config
             .version
             .clone()
