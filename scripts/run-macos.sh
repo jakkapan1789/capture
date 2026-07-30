@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build and launch Capture as a real .app, so macOS will grant it Screen
+# Build and launch FITS Capture as a real .app, so macOS will grant it Screen
 # Recording permission.
 #
 # `tauri dev` runs the bare binary from target/debug. That binary has no
@@ -34,7 +34,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CONFIG="src-tauri/tauri.conf.json"
-APP="src-tauri/target/debug/bundle/macos/Capture.app"
+APP="src-tauri/target/debug/bundle/macos/FITS Capture.app"
 
 # Read the identifier from the config rather than repeating it here, so this
 # cannot drift from what the app is actually built as.
@@ -72,7 +72,7 @@ cat <<NOTE
 
 If capture comes back as your wallpaper with every window missing, macOS has not
 granted permission yet. The app asks on first capture; if the prompt does not
-appear, enable "Capture" in:
+appear, enable "FITS Capture" in:
 
   System Settings -> Privacy & Security -> Screen & System Audio Recording
 

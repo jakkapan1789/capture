@@ -66,6 +66,9 @@ windows = { version = "0.62", features = [
   "Media_Ocr",
   "Security_Cryptography",
   "Storage_Streams",
+  # Win32, for the title bar colours Tauri has no API for - see window_chrome.
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
 ] }
 
 # Our own code stays unoptimised so `tauri dev` rebuilds stay fast, but the

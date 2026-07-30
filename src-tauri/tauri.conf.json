@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Capture",
+  "productName": "FITS Capture",
   "version": "0.2.0",
   "identifier": "com.jakkapanpakeerat.capture",
   "build": {
@@ -13,13 +13,14 @@
     "windows": [
       {
         "label": "main",
-        "title": "Capture",
-        "width": 990,
+        "title": "FITS Capture",
+        "width": 1070,
         "height": 570,
-        "minWidth": 990,
+        "minWidth": 1070,
         "minHeight": 570,
         "theme": "Dark",
-        "backgroundColor": "#16171a"
+        "backgroundColor": "#16171a",
+        "visible": false
       }
     ],
     "security": {
@@ -37,7 +38,7 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "copyright": "\u00a9 2026 Jakkapan Pakeerat",
-    "publisher": "Jakkapan Pakeerat"
+    "copyright": "\u00a9 2026 FITS",
+    "publisher": "FITS"
   }
 }

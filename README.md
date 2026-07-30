@@ -1,10 +1,12 @@
-# Capture
+# FITS Capture
 
-Screen capture with annotations you can always re-edit.
+Internal screen capture and annotation tool for FITS.
 
 A lightweight capture tool: as small as Greenshot, with annotation closer to
-Snagit — numbered step badges, clean blur — and a history that lets you reopen an
-old capture and keep editing it.
+Snagit — numbered step badges, clean blur, QR and barcode scanning — and a
+history that lets you reopen an old capture and keep editing it.
+
+Distributed inside the company only; it is not published anywhere.
 
 Built with [Tauri 2](https://tauri.app) (Rust + system WebView, so the bundle
 stays a few megabytes rather than a few hundred) and
