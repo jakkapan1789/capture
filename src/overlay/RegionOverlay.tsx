@@ -8,10 +8,40 @@
 
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { captureRegion, closeRegionOverlay, type Region } from "../lib/ipc";
+import {
+  addScrollFrame,
+  beginScrollCapture,
+  cancelScrollCapture,
+  captureRegion,
+  closeRegionOverlay,
+  finishScrollCapture,
+  type Region,
+} from "../lib/ipc";
+import ScrollCaptureBar from "./ScrollCaptureBar";
 
 /** Ignore stray clicks and accidental micro-drags. */
 const MIN_DRAG = 4;
+
+declare global {
+  interface Window {
+    /** Set by the initialization script Rust attaches when opening this window. */
+    __SCROLL_CAPTURE__?: boolean;
+  }
+}
+
+/**
+ * Whether this picker is choosing the area for a scrolling capture.
+ *
+ * Planted by Rust as an initialization script, which runs before any of this
+ * bundle does, so reading it once at module scope is safe. The overlay is its
+ * own webview, so there is no shared state to keep in step and no stale flag
+ * that could make the next ordinary capture behave strangely.
+ *
+ * It was a query string first. That silently never arrived - `WebviewUrl::App`
+ * takes a *path*, so `index.html?scroll=1` names a file rather than passing a
+ * parameter - and every scrolling capture quietly behaved like an ordinary one.
+ */
+const SCROLLING = window.__SCROLL_CAPTURE__ === true;
 
 interface DragState {
   startX: number;
@@ -34,11 +64,20 @@ export default function RegionOverlay() {
   // Guards against a second capture being fired while the first is in flight -
   // the window is still up during the pre-capture settle delay.
   const capturing = useRef(false);
+  /**
+   * Set once a scrolling capture has started, at which point this window has
+   * been shrunk to the controls bar and is no longer a picker at all.
+   */
+  const [scrolling, setScrolling] = useState(false);
 
   const overlayRef = useRef<HTMLDivElement>(null);
 
   const cancel = useCallback(() => {
-    void closeRegionOverlay();
+    // A scrolling capture owns backend state and has taken the main window's
+    // place on screen, so it cannot just close the window - the backend has to
+    // drop the half-built image and give the main window back.
+    if (SCROLLING) void cancelScrollCapture();
+    else void closeRegionOverlay();
   }, []);
 
   // Make sure keystrokes reach us. The window must hold keyboard focus and a
@@ -88,12 +127,30 @@ export default function RegionOverlay() {
 
     capturing.current = true;
     try {
-      await captureRegion(region);
+      if (SCROLLING) {
+        await beginScrollCapture(region);
+        setScrolling(true);
+      } else {
+        await captureRegion(region);
+      }
     } catch (error) {
       console.error("region capture failed", error);
       cancel();
     }
   };
+
+  // Once the capture is running this window is the controls bar, not a picker:
+  // it has been resized and moved clear of the area, and everything below -
+  // the scrims, the drag handling - describes a window that no longer exists.
+  if (scrolling) {
+    return (
+      <ScrollCaptureBar
+        onFrame={addScrollFrame}
+        onStop={finishScrollCapture}
+        onCancel={cancelScrollCapture}
+      />
+    );
+  }
 
   const region = drag ? toRegion(drag) : null;
 

@@ -1,10 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capabilities for the editor window and the region-selection overlay.",
+  "description": "Capabilities for the editor window, the region picker and the scrolling-capture outline.",
   "windows": [
     "main",
-    "region-overlay"
+    "region-overlay",
+    "scroll-outline"
   ],
   "permissions": [
     "core:default",

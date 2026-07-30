@@ -1,0 +1,117 @@
+/**
+ * The controls shown while a scrolling capture is running.
+ *
+ * This is the region picker's own window after Rust has shrunk it and moved it
+ * clear of the area being captured - which is why it is a bar floating over the
+ * screen rather than anything in the main window: the main window is hidden,
+ * and bringing it back would put it in front of the very page being scrolled.
+ *
+ * The user scrolls by hand; this asks the backend for a frame on a timer and
+ * shows how tall the picture has grown. The frames themselves never come here.
+ */
+
+import { useEffect, useRef, useState } from "react";
+
+import { CheckIcon, CrossIcon } from "../lib/icons";
+import type { ScrollProgress } from "../lib/ipc";
+
+/**
+ * How often to take a frame.
+ *
+ * Fast enough that an ordinary scroll flick still overlaps the previous frame -
+ * lose the overlap and the stitcher has nothing to line up against - and slow
+ * enough that each grab has finished long before the next is due.
+ */
+const FRAME_INTERVAL = 300;
+
+interface Props {
+  onFrame: () => Promise<ScrollProgress>;
+  onStop: () => Promise<unknown>;
+  onCancel: () => Promise<unknown>;
+}
+
+export default function ScrollCaptureBar({ onFrame, onStop, onCancel }: Props) {
+  const [height, setHeight] = useState(0);
+  const [lost, setLost] = useState(false);
+  const [stopping, setStopping] = useState(false);
+
+  /**
+   * True while a frame is being taken.
+   *
+   * The interval must not stack: a grab that runs long would otherwise have a
+   * second one queued behind it, and two captures of the same region racing
+   * each other push frames into the stitcher out of order.
+   */
+  const busy = useRef(false);
+  const stopped = useRef(false);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (busy.current || stopped.current) return;
+      busy.current = true;
+      void onFrame()
+        .then((progress) => {
+          setHeight(progress.height);
+          // Sticky rather than momentary: the gap is in the finished picture
+          // whatever happens next, so it should not blink out of sight a third
+          // of a second later.
+          if (progress.lost) setLost(true);
+        })
+        .catch((error) => console.error("scrolling capture frame failed", error))
+        .finally(() => {
+          busy.current = false;
+        });
+    }, FRAME_INTERVAL);
+
+    return () => clearInterval(timer);
+  }, [onFrame]);
+
+  const stop = () => {
+    if (stopped.current) return;
+    stopped.current = true;
+    setStopping(true);
+    void onStop().catch((error) => {
+      console.error("could not finish the scrolling capture", error);
+      void onCancel();
+    });
+  };
+
+  const cancel = () => {
+    stopped.current = true;
+    void onCancel();
+  };
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") cancel();
+      if (event.key === "Enter") stop();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
+
+  return (
+    <div className="scroll-bar">
+      <div className="scroll-bar-status">
+        <strong>{stopping ? "Saving…" : "Scroll the page"}</strong>
+        <span>
+          {lost ? "Scrolled too fast - part was missed" : `${height}px captured`}
+        </span>
+      </div>
+
+      <button type="button" className="btn icon-only" onClick={cancel} title="Cancel (Esc)">
+        <CrossIcon />
+      </button>
+      <button
+        type="button"
+        className="btn primary"
+        onClick={stop}
+        disabled={stopping}
+        title="Finish and save (Enter)"
+      >
+        <CheckIcon />
+        <span>Stop</span>
+      </button>
+    </div>
+  );
+}

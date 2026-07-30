@@ -1,0 +1,673 @@
+//! Joining a scrolling capture back into one tall image.
+//!
+//! Frames arrive one at a time, each one the same rectangle of the screen taken
+//! a moment apart while the user scrolls. Consecutive frames overlap; the job is
+//! to work out by how much and keep only what is new.
+//!
+//! # Why this is not photo stitching
+//!
+//! Aligning photographs needs correlation, feature matching and sub-pixel
+//! sampling, because no two exposures produce identical pixels. A screen is the
+//! opposite: the same content rendered twice is the *same bytes*. So the offset
+//! between two frames can be found by exact row matching, which is both simpler
+//! and exact - there is no "close enough" result to tune a threshold against.
+//!
+//! # What a real page does to this
+//!
+//! Two things break a naive version, and neither is the one you would guess.
+//!
+//! **Rows that repeat carry no position.** A solid header, or the white space
+//! either side of a paragraph, is a run of identical rows - and a run of
+//! identical rows matches itself at *every* offset. Measuring from the top of
+//! the frame therefore finds an offset of one, and the capture crawls forward a
+//! row at a time appending a header to itself. The band the offset is measured
+//! from has to be chosen for being *unlike* its neighbours.
+//!
+//! **"Identical between frames" is not "pinned".** The first version measured
+//! the unscrolling bands by counting rows that matched at the same position,
+//! which also counts every blank row that happened to look the same - on a
+//! plain document it swallowed a third of the frame, leaving too little room to
+//! find any realistic scroll step, and every frame came back as a break. So
+//! nothing is measured up front. The extent of the scrolling area is read off
+//! the match itself: it is exactly as far down as the correspondence holds.
+
+use anyhow::{anyhow, Result};
+use image::RgbaImage;
+
+/// How many consecutive rows must line up before an offset is believed.
+///
+/// A single row matching means little - a page of body text has many identical
+/// blank rows, and any of them would do. A run of two dozen is specific enough
+/// to land on one offset and no other, while staying far smaller than any
+/// realistic scroll step.
+const MATCH_BAND: u32 = 24;
+
+/// Distinct rows that make a band specific enough to measure an offset from.
+const ENOUGH_VARIETY: usize = 4;
+
+/// What one frame added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Advance {
+    /// The picture had not moved since the last frame, so nothing was added.
+    Unchanged,
+    /// This many new rows were appended.
+    Added(u32),
+    /// No overlap could be found: the view jumped by more than a frame, and
+    /// whatever lies between the two is content nobody captured.
+    Lost,
+}
+
+/// Accumulates overlapping frames into one tall image.
+pub struct Stitcher {
+    width: u32,
+    frame_height: u32,
+    /// Rows collected so far, RGBA, `width * 4` bytes each.
+    rows: Vec<Vec<u8>>,
+    /// The frame the next one will be compared against, and its row hashes.
+    previous: RgbaImage,
+    previous_hashes: Vec<u64>,
+    /// Rows of pinned content along the bottom, once a match has revealed them.
+    ///
+    /// Held back rather than appended, so a status bar or sticky footer is
+    /// written once at the foot of the finished image instead of every time the
+    /// page moves.
+    footer_height: Option<u32>,
+}
+
+fn row_bytes(image: &RgbaImage, y: u32) -> &[u8] {
+    let stride = image.width() as usize * 4;
+    let start = y as usize * stride;
+    &image.as_raw()[start..start + stride]
+}
+
+fn rows_equal(a: &RgbaImage, ay: u32, b: &RgbaImage, by: u32) -> bool {
+    row_bytes(a, ay) == row_bytes(b, by)
+}
+
+/// One hash per row, so the offset search compares integers instead of scanlines.
+///
+/// The search tries many candidate bands at many offsets; done on raw bytes that
+/// is millions of scanline comparisons per frame, which at three frames a second
+/// is not affordable. Hashing each row once turns the inner loop into integer
+/// equality, and the band that wins is checked against the real bytes afterwards
+/// so a collision cannot decide anything.
+fn hash_rows(image: &RgbaImage) -> Vec<u64> {
+    (0..image.height())
+        .map(|y| {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for &byte in row_bytes(image, y) {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash
+        })
+        .collect()
+}
+
+impl Stitcher {
+    pub fn new(first: RgbaImage) -> Result<Self> {
+        if first.width() == 0 || first.height() == 0 {
+            return Err(anyhow!("a scrolling capture cannot start from an empty frame"));
+        }
+
+        let rows = (0..first.height())
+            .map(|y| row_bytes(&first, y).to_vec())
+            .collect();
+
+        Ok(Self {
+            width: first.width(),
+            frame_height: first.height(),
+            rows,
+            previous_hashes: hash_rows(&first),
+            previous: first,
+            footer_height: None,
+        })
+    }
+
+    /// Rows of pinned content found along the bottom of the view.
+    ///
+    /// Zero until a frame has shown otherwise, and zero for good on a page with
+    /// nothing pinned down there.
+    #[cfg(test)]
+    fn detected_footer(&self) -> u32 {
+        self.footer_height.unwrap_or(0)
+    }
+
+    /// Height of the image built so far, including any held-back footer.
+    pub fn height(&self) -> u32 {
+        self.rows.len() as u32 + self.footer_height.unwrap_or(0)
+    }
+
+    /// Offer the next frame.
+    pub fn push(&mut self, frame: RgbaImage) -> Result<Advance> {
+        if frame.width() != self.width || frame.height() != self.frame_height {
+            return Err(anyhow!(
+                "every frame of a scrolling capture must be the same size: expected {}x{}, got {}x{}",
+                self.width,
+                self.frame_height,
+                frame.width(),
+                frame.height()
+            ));
+        }
+
+        let hashes = hash_rows(&frame);
+
+        let Some((at, shift)) = self.find_shift(&frame, &hashes) else {
+            // Identical frames are the ordinary case both before the user has
+            // started scrolling and after the page will go no further.
+            if hashes == self.previous_hashes && self.frames_identical(&frame) {
+                self.adopt(frame, hashes);
+                return Ok(Advance::Unchanged);
+            }
+
+            // Nothing to join this frame onto - but it becomes the frame the
+            // next one is measured against all the same. Holding on to the old
+            // one instead meant a single flick of the wheel, which easily moves
+            // further than a frame in the third of a second between grabs, left
+            // every later frame being compared against a position the page had
+            // long since left: the capture stopped growing and never restarted.
+            // Content was missed either way; this at least resumes.
+            self.adopt(frame, hashes);
+            return Ok(Advance::Lost);
+        };
+
+        let scroll_end = self.scroll_end(&hashes, at, shift);
+        self.hold_back_footer(scroll_end);
+
+        // The new content is the bottom `shift` rows of the scrolling area -
+        // everything above it having already arrived in an earlier frame.
+        for y in (scroll_end - shift)..scroll_end {
+            self.rows.push(row_bytes(&frame, y).to_vec());
+        }
+
+        self.adopt(frame, hashes);
+        Ok(Advance::Added(shift))
+    }
+
+    /// The finished image, with any pinned footer written once at the foot of it.
+    pub fn finish(mut self) -> Result<RgbaImage> {
+        // Taken from the last frame rather than the first: a footer that shows
+        // a position or a count should read as it did when the capture ended.
+        if let Some(footer) = self.footer_height {
+            for y in (self.frame_height - footer)..self.frame_height {
+                self.rows.push(row_bytes(&self.previous, y).to_vec());
+            }
+        }
+
+        let height = self.rows.len() as u32;
+        let mut buffer = Vec::with_capacity(self.rows.len() * self.width as usize * 4);
+        for row in self.rows {
+            buffer.extend_from_slice(&row);
+        }
+
+        RgbaImage::from_raw(self.width, height, buffer)
+            .ok_or_else(|| anyhow!("the stitched image did not fit its own dimensions"))
+    }
+
+    fn adopt(&mut self, frame: RgbaImage, hashes: Vec<u64>) {
+        self.previous = frame;
+        self.previous_hashes = hashes;
+    }
+
+    fn frames_identical(&self, frame: &RgbaImage) -> bool {
+        (0..self.frame_height).all(|y| rows_equal(&self.previous, y, frame, y))
+    }
+
+    /// Where the scrolling area stops, read off the match that was just found.
+    ///
+    /// Below the scrolling area sits anything pinned to the bottom of the view.
+    /// Pinned content does *not* move by `shift`, so the correspondence that
+    /// holds all the way down a scrolling page breaks exactly where that content
+    /// begins - which makes the break the measurement, with nothing to configure
+    /// and nothing to detect up front.
+    fn scroll_end(&self, hashes: &[u64], at: u32, shift: u32) -> u32 {
+        // Rows below this have scrolled in from outside and have no counterpart
+        // in the previous frame to be compared against.
+        let comparable = self.frame_height - shift;
+
+        // Counted from the bottom up, not from the top down. Pinned content
+        // reaches the foot of the view, so the run of rows that fail to
+        // correspond runs to the bottom too - whereas searching downwards for
+        // the *first* failure calls everything below it pinned, and a single row
+        // that changed for its own reasons is enough to trigger that. A picture
+        // finishing loading, a row highlighting under the pointer, a caret
+        // blinking: any one of them cut the frame short and had the rest
+        // re-appear at the end of the finished image as a band that did not
+        // belong there.
+        let mut y = comparable;
+        while y > at && hashes[(y - 1) as usize] != self.previous_hashes[(y - 1 + shift) as usize] {
+            y -= 1;
+        }
+
+        if y == comparable {
+            // The correspondence held to the last comparable row: nothing is
+            // pinned along the bottom.
+            self.frame_height
+        } else {
+            y + shift
+        }
+    }
+
+    /// Trim the trailing pinned rows off the collected image, once.
+    ///
+    /// They arrived with the first frame, before there was any way to know they
+    /// were pinned. `finish` puts them back at the end.
+    fn hold_back_footer(&mut self, scroll_end: u32) {
+        if self.footer_height.is_some() {
+            return;
+        }
+        let footer = self.frame_height - scroll_end;
+        self.footer_height = Some(footer);
+        if footer > 0 {
+            self.rows.truncate(self.rows.len() - footer as usize);
+        }
+    }
+
+    /// How far the picture scrolled, and the band of rows that showed it.
+    ///
+    /// Bands are tried from the top of the frame downwards until one *decides*
+    /// the question. Three things stop a band deciding it, and all three were
+    /// found by watching this fail on real pages rather than by thinking about
+    /// it beforehand:
+    ///
+    /// * **Too few distinct rows.** A run of identical rows - a solid header,
+    ///   the white space beside a paragraph - matches itself at every offset, so
+    ///   it can only produce a wrong answer.
+    /// * **Unchanged from the previous frame in place.** That is what pinned
+    ///   content looks like, and it exists nowhere else to be found.
+    /// * **Straddling the two.** A band that covers the bottom of a sticky
+    ///   header *and* the top of the scrolling content below it can never match
+    ///   anywhere, because no single offset moves both halves. This is the one
+    ///   that cannot be screened out by looking at the band alone - which is why
+    ///   the loop tries the next band rather than giving up on the frame.
+    ///
+    /// The earliest usable band wins, because the band is looked for in the
+    /// previous frame *below* where it sits in this one: one taken near the foot
+    /// leaves almost no distance to search, and any longer scroll then reads as
+    /// a break.
+    ///
+    /// An offset also has to be the *only* offset. A band that lines up twice
+    /// has found a page that repeats itself, and picking the first would be a
+    /// guess, so that band is abandoned too.
+    fn find_shift(&self, frame: &RgbaImage, hashes: &[u64]) -> Option<(u32, u32)> {
+        let band = MATCH_BAND.min(self.frame_height);
+        if self.frame_height <= band {
+            return None;
+        }
+
+        let row = |index: u32| index as usize;
+
+        // Every third row: the band is far wider than the step, so this cannot
+        // step over a usable stretch, and it keeps the scan cheap on a tall frame.
+        for at in (0..=(self.frame_height - band)).step_by(3) {
+            let pinned = (0..band).all(|r| hashes[row(at + r)] == self.previous_hashes[row(at + r)]);
+            if pinned {
+                continue;
+            }
+
+            let distinct = 1 + (1..band)
+                .filter(|&r| hashes[row(at + r - 1)] != hashes[row(at + r)])
+                .count();
+            if distinct < ENOUGH_VARIETY {
+                continue;
+            }
+
+            let max_shift = self.frame_height - band - at;
+            let mut found = None;
+            let mut ambiguous = false;
+            for shift in 1..=max_shift {
+                let lines_up = (0..band)
+                    .all(|r| self.previous_hashes[row(at + shift + r)] == hashes[row(at + r)]);
+                if lines_up {
+                    if found.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    found = Some(shift);
+                }
+            }
+            if ambiguous {
+                continue;
+            }
+
+            // Hashes narrowed it to one offset; the bytes decide it.
+            if let Some(shift) = found {
+                let real = (0..band).all(|r| rows_equal(&self.previous, at + shift + r, frame, at + r));
+                if real {
+                    return Some((at, shift));
+                }
+            }
+        }
+
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tall image whose every row is a different, recognisable colour.
+    ///
+    /// Row `y` is filled with a value derived from `y`, so a stitched result can
+    /// be compared against the original exactly - if any row is duplicated,
+    /// dropped or reordered, the comparison says so.
+    fn ruler(width: u32, height: u32) -> RgbaImage {
+        RgbaImage::from_fn(width, height, |_, y| {
+            image::Rgba([(y % 251) as u8, (y / 251) as u8, ((y * 7) % 253) as u8, 255])
+        })
+    }
+
+    /// The `height`-tall window of `source` starting at `top`, with optional
+    /// bands of pinned content drawn over the top and bottom of it.
+    fn window(
+        source: &RgbaImage,
+        top: u32,
+        height: u32,
+        sticky_top: u32,
+        sticky_bottom: u32,
+    ) -> RgbaImage {
+        RgbaImage::from_fn(source.width(), height, |x, y| {
+            if y < sticky_top {
+                image::Rgba([9, 9, 9, 255])
+            } else if y >= height - sticky_bottom {
+                image::Rgba([200, 0, 200, 255])
+            } else {
+                *source.get_pixel(x, top + y)
+            }
+        })
+    }
+
+    fn assert_same(left: &RgbaImage, right: &RgbaImage) {
+        assert_eq!(
+            (left.width(), left.height()),
+            (right.width(), right.height()),
+            "size"
+        );
+        for y in 0..left.height() {
+            assert_eq!(row_bytes(left, y), row_bytes(right, y), "row {y} differs");
+        }
+    }
+
+    /// The plain case: a page scrolled in even steps, nothing pinned.
+    #[test]
+    fn rebuilds_a_page_scrolled_in_even_steps() {
+        let page = ruler(40, 500);
+        let frame_height = 120;
+        let step = 50;
+
+        let mut stitcher = Stitcher::new(window(&page, 0, frame_height, 0, 0)).unwrap();
+        let mut top = step;
+        while top + frame_height <= page.height() {
+            let advance = stitcher.push(window(&page, top, frame_height, 0, 0)).unwrap();
+            assert_eq!(advance, Advance::Added(step), "at scroll {top}");
+            top += step;
+        }
+
+        let stitched = stitcher.finish().unwrap();
+        let covered = top - step + frame_height;
+        assert_same(&stitched, &window(&page, 0, covered, 0, 0));
+    }
+
+    /// Uneven steps are what a human scrolling by hand actually produces.
+    #[test]
+    fn rebuilds_a_page_scrolled_by_hand() {
+        let page = ruler(40, 600);
+        let frame_height = 150;
+
+        let mut stitcher = Stitcher::new(window(&page, 0, frame_height, 0, 0)).unwrap();
+        let mut top = 0;
+        for step in [17, 63, 8, 91, 44, 120, 5] {
+            top += step;
+            stitcher.push(window(&page, top, frame_height, 0, 0)).unwrap();
+        }
+
+        let stitched = stitcher.finish().unwrap();
+        assert_same(&stitched, &window(&page, 0, top + frame_height, 0, 0));
+    }
+
+    /// A sticky header must appear once, and must not be mistaken for the page
+    /// standing still.
+    #[test]
+    fn a_pinned_header_is_kept_once_and_does_not_hide_the_scrolling() {
+        let page = ruler(40, 400);
+        let (frame_height, sticky, step) = (120, 30, 40);
+
+        let mut stitcher = Stitcher::new(window(&page, 0, frame_height, sticky, 0)).unwrap();
+        let mut top = step;
+        while top + frame_height <= page.height() {
+            let advance = stitcher
+                .push(window(&page, top, frame_height, sticky, 0))
+                .unwrap();
+            assert_eq!(advance, Advance::Added(step), "pinned header hid the scroll");
+            top += step;
+        }
+
+        let stitched = stitcher.finish().unwrap();
+        // One header band, then the page from where the first frame started.
+        let header_rows = (0..sticky).filter(|&y| {
+            row_bytes(&stitched, y) == row_bytes(&window(&page, 0, frame_height, sticky, 0), y)
+        });
+        assert_eq!(header_rows.count(), sticky as usize);
+        assert_eq!(stitched.height(), (top - step) + frame_height);
+    }
+
+    /// A pinned footer belongs at the foot of the finished image, not repeated
+    /// through the middle of it.
+    #[test]
+    fn a_pinned_footer_is_written_once_at_the_end() {
+        let page = ruler(40, 400);
+        let (frame_height, sticky, step) = (120, 25, 40);
+        let footer = image::Rgba([200u8, 0, 200, 255]);
+
+        let mut stitcher = Stitcher::new(window(&page, 0, frame_height, 0, sticky)).unwrap();
+        let mut top = step;
+        while top + frame_height <= page.height() {
+            stitcher
+                .push(window(&page, top, frame_height, 0, sticky))
+                .unwrap();
+            top += step;
+        }
+
+        let stitched = stitcher.finish().unwrap();
+        let is_footer = |y: u32| (0..stitched.width()).all(|x| *stitched.get_pixel(x, y) == footer);
+
+        for y in 0..stitched.height() - sticky {
+            assert!(!is_footer(y), "footer band repeated at row {y}");
+        }
+        for y in (stitched.height() - sticky)..stitched.height() {
+            assert!(is_footer(y), "footer missing from the end, row {y}");
+        }
+    }
+
+    /// Scrolling stops. The frames that arrive afterwards must add nothing.
+    #[test]
+    fn a_still_picture_adds_nothing() {
+        let page = ruler(40, 300);
+        let frame = window(&page, 60, 120, 0, 0);
+
+        let mut stitcher = Stitcher::new(frame.clone()).unwrap();
+        let before = stitcher.height();
+
+        assert_eq!(stitcher.push(frame.clone()).unwrap(), Advance::Unchanged);
+        assert_eq!(stitcher.push(frame).unwrap(), Advance::Unchanged);
+        assert_eq!(stitcher.height(), before);
+    }
+
+    /// Scrolling further than a whole frame in one step leaves a gap, and a gap
+    /// must be reported rather than papered over by butting the two together.
+    #[test]
+    fn a_jump_past_the_overlap_is_reported() {
+        let page = ruler(40, 800);
+        let frame_height = 100;
+
+        let mut stitcher = Stitcher::new(window(&page, 0, frame_height, 0, 0)).unwrap();
+        let advance = stitcher
+            .push(window(&page, frame_height + 200, frame_height, 0, 0))
+            .unwrap();
+        assert_eq!(advance, Advance::Lost);
+    }
+
+    /// A page like a real one: mostly blank, with content here and there.
+    ///
+    /// `ruler` gives every row its own colour, which is the easiest thing there
+    /// is to stitch and the least like a document. A real page is long runs of
+    /// identical blank rows - and those are what a careless frozen-band
+    /// measurement mistakes for content that is pinned in place.
+    fn document(width: u32, height: u32) -> RgbaImage {
+        RgbaImage::from_fn(width, height, |x, y| {
+            if y > 8 && y % 24 < 3 && x % 37 < 22 {
+                image::Rgba([(y % 97) as u8, 40, 40, 255])
+            } else {
+                image::Rgba([255, 255, 255, 255])
+            }
+        })
+    }
+
+    #[test]
+    fn stitches_a_page_whose_background_is_blank() {
+        let page = document(60, 500);
+        let (frame_height, step) = (120, 40);
+
+        let mut stitcher = Stitcher::new(window(&page, 0, frame_height, 0, 0)).unwrap();
+        let mut top = step;
+        while top + frame_height <= page.height() {
+            stitcher.push(window(&page, top, frame_height, 0, 0)).unwrap();
+            top += step;
+        }
+
+        assert_eq!(
+            stitcher.height(),
+            (top - step) + frame_height,
+            "blank background stopped the stitching"
+        );
+    }
+
+    /// The real sequence: the timer fires before the user has begun to scroll,
+    /// so the first pair of frames is identical. Whatever is learned from a pair
+    /// of frames has to survive that.
+    #[test]
+    fn a_still_first_frame_does_not_break_what_follows() {
+        let page = document(60, 500);
+        let (frame_height, step) = (120, 40);
+        let first = window(&page, 0, frame_height, 0, 0);
+
+        let mut stitcher = Stitcher::new(first.clone()).unwrap();
+        assert_eq!(stitcher.push(first).unwrap(), Advance::Unchanged);
+
+        let mut top = step;
+        while top + frame_height <= page.height() {
+            stitcher.push(window(&page, top, frame_height, 0, 0)).unwrap();
+            top += step;
+        }
+
+        assert_eq!(
+            stitcher.height(),
+            (top - step) + frame_height,
+            "a still first frame stopped everything after it"
+        );
+    }
+
+    /// The same, with the sticky header a real site has. This is the shape of
+    /// the failure reported from the app: nothing was ever appended.
+    #[test]
+    fn a_still_first_frame_then_a_pinned_header() {
+        let page = document(60, 500);
+        let (frame_height, sticky, step) = (120, 40, 40);
+        let first = window(&page, 0, frame_height, sticky, 0);
+
+        let mut stitcher = Stitcher::new(first.clone()).unwrap();
+        assert_eq!(stitcher.push(first).unwrap(), Advance::Unchanged);
+
+        let mut top = step;
+        while top + frame_height <= page.height() {
+            stitcher
+                .push(window(&page, top, frame_height, sticky, 0))
+                .unwrap();
+            top += step;
+        }
+
+        assert_eq!(
+            stitcher.height(),
+            (top - step) + frame_height,
+            "a pinned header after a still start stopped the stitching"
+        );
+    }
+
+    /// One row changing for its own reasons must not be read as pinned content.
+    ///
+    /// Pages do this constantly - a picture finishes loading, a row lights up
+    /// under the pointer. Treating the first such row as the top of a pinned
+    /// band threw away everything below it and put it back at the end of the
+    /// finished image, which is what a real capture of a search page showed:
+    /// the site header re-appearing two thirds of the way down.
+    #[test]
+    fn a_patch_that_changed_on_its_own_is_not_a_pinned_footer() {
+        let page = ruler(40, 400);
+        let (frame_height, step) = (120, 30);
+
+        let mut stitcher = Stitcher::new(window(&page, 0, frame_height, 0, 0)).unwrap();
+
+        let mut top = step;
+        while top + frame_height <= page.height() {
+            let mut frame = window(&page, top, frame_height, 0, 0);
+            // Something halfway down repaints itself, unrelated to scrolling.
+            for x in 0..frame.width() {
+                frame.put_pixel(x, frame_height / 2, image::Rgba([1, 2, 3, 255]));
+            }
+            stitcher.push(frame).unwrap();
+            top += step;
+        }
+
+        // Nothing on this page is pinned along the bottom, so nothing should
+        // have been held back. Asserting on the height alone would prove
+        // nothing: a wrongly-detected footer is trimmed off the front and added
+        // back at the end, so the total comes out the same while the content in
+        // the middle is wrong.
+        assert_eq!(
+            stitcher.detected_footer(),
+            0,
+            "a row that repainted itself was taken for the top of a pinned band"
+        );
+        assert_eq!(stitcher.height(), (top - step) + frame_height);
+    }
+
+    /// One scroll too fast must not end the capture.
+    ///
+    /// A flick of the wheel can move further than a frame in the third of a
+    /// second between grabs. That frame has nothing to join onto - but the ones
+    /// after it do, and if the stitcher is still holding the frame from before
+    /// the flick it will never match anything again.
+    #[test]
+    fn recovers_after_one_scroll_that_was_too_fast() {
+        let page = ruler(40, 900);
+        let frame_height = 120;
+
+        let mut stitcher = Stitcher::new(window(&page, 0, frame_height, 0, 0)).unwrap();
+        stitcher.push(window(&page, 40, frame_height, 0, 0)).unwrap();
+
+        // Past the overlap: reported, and nothing to add.
+        assert_eq!(
+            stitcher.push(window(&page, 600, frame_height, 0, 0)).unwrap(),
+            Advance::Lost
+        );
+
+        // Carrying on scrolling from where the flick landed must work again.
+        assert_eq!(
+            stitcher.push(window(&page, 640, frame_height, 0, 0)).unwrap(),
+            Advance::Added(40),
+            "the capture never recovered from a single fast scroll"
+        );
+    }
+
+    /// The region is fixed for the whole capture; a frame of another size is a
+    /// caller error, not something to guess around.
+    #[test]
+    fn frames_must_all_be_the_same_size() {
+        let page = ruler(40, 300);
+        let mut stitcher = Stitcher::new(window(&page, 0, 120, 0, 0)).unwrap();
+        assert!(stitcher.push(window(&page, 10, 90, 0, 0)).is_err());
+    }
+}
+
+

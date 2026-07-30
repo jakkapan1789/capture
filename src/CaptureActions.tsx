@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 
 import ContextMenu from "./components/ContextMenu";
-import { CropIcon, GearIcon, MonitorIcon } from "./lib/icons";
+import { CropIcon, GearIcon, MonitorIcon, ScrollCaptureIcon } from "./lib/icons";
 
 /**
  * Capture and settings, at the right of the toolbar.
@@ -14,12 +14,14 @@ import { CropIcon, GearIcon, MonitorIcon } from "./lib/icons";
 interface Props {
   onCaptureRegion: () => void;
   onCaptureScreen: () => void;
+  onCaptureScrolling: () => void;
   onOpenSettings: () => void;
 }
 
 export default function CaptureActions({
   onCaptureRegion,
   onCaptureScreen,
+  onCaptureScrolling,
   onOpenSettings,
 }: Props) {
   const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
@@ -83,6 +85,12 @@ export default function CaptureActions({
           <button type="button" role="menuitem" onClick={() => run(onCaptureScreen)}>
             <MonitorIcon />
             <span>Full screen</span>
+          </button>
+          {/* Named for what it is for rather than for how it works: people look
+              for "the one that gets the whole page", not for "stitching". */}
+          <button type="button" role="menuitem" onClick={() => run(onCaptureScrolling)}>
+            <ScrollCaptureIcon />
+            <span>Scrolling page</span>
           </button>
         </ContextMenu>
       )}
