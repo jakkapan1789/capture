@@ -1,9 +1,14 @@
 name: Release
 
 # Push a tag to cut a release:
-#   npm version 0.2.0 --no-git-tag-version   # keep package.json in step
+#   npm version 0.3.0 --no-git-tag-version   # keep package.json in step
 #   # bump `version` in src-tauri/tauri.conf.json to match
-#   git commit -am "Release v0.2.0" && git tag v0.2.0 && git push --follow-tags
+#   git commit -am "Release v0.3.0" && git tag v0.3.0 && git push --follow-tags
+#
+# Windows only, and only the .msi: this is distributed inside the company to
+# Windows machines. macOS is the development platform, built locally with
+# `npm run dev:app`, which passes its own --bundles and is unaffected by the
+# `targets` in tauri.conf.json.
 on:
   push:
     tags: ["v*"]
@@ -21,10 +26,6 @@ jobs:
         include:
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
-          - platform: macos-latest
-            target: aarch64-apple-darwin
-          - platform: macos-latest
-            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -46,18 +47,10 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: FITS Capture ${{ github.ref_name }}
           releaseBody: |
-            ### Downloads
+            Internal build. Windows installer (`.msi`), 64-bit.
 
-            - **Windows** — `.exe` installer (or `.msi`)
-            - **macOS** — `.dmg` (Apple Silicon or Intel)
-
-            Neither build is code-signed yet, so the first launch needs one extra step:
-
-            - Windows: SmartScreen — *More info* → *Run anyway*
-            - macOS: right-click the app → *Open*
-
-            macOS also needs Screen Recording permission
-            (System Settings → Privacy & Security → Screen & System Audio Recording).
+            The build is not code-signed, so SmartScreen will warn on first run:
+            *More info* → *Run anyway*.
           # Draft, so the release can be checked before anyone can download it.
           releaseDraft: true
           prerelease: false
