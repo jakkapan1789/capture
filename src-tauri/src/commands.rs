@@ -543,6 +543,12 @@ fn scroll_bar_position(monitor: LogicalRegion) -> (f64, f64) {
 /// finished image as though it had been part of the page.
 const SCROLL_OUTLINE_CLEARANCE: f64 = 3.0;
 
+/// How long the outline window is left hidden after being created.
+///
+/// Long enough for WebView2 to have painted the transparent page into it, since
+/// an unpainted one is an opaque black rectangle sitting over the picture.
+const OUTLINE_REVEAL: Duration = Duration::from_millis(250);
+
 /// Put a frame around the area a scrolling capture is watching.
 ///
 /// Covers the monitor and is click-through, so the scroll it exists to show
@@ -553,17 +559,81 @@ const SCROLL_OUTLINE_CLEARANCE: f64 = 3.0;
 /// outline touched would be inside the frames being grabbed, and a line the app
 /// drew itself would be stitched down the finished image as if it had been part
 /// of the page.
-fn show_scroll_outline<R: Runtime>(app: &AppHandle<R>, region: LogicalRegion) -> Result<(), String> {
+fn show_scroll_outline<R: Runtime>(
+    app: &AppHandle<R>,
+    monitor: LogicalRegion,
+    region: LogicalRegion,
+    bar: LogicalRegion,
+) -> Result<(), String> {
     if app.get_webview_window(SCROLL_OUTLINE_LABEL).is_some() {
         return Ok(());
     }
 
+    // The hole, in the window's own coordinates. Grown by the same clearance the
+    // frame is drawn at, which is what stops the dimming from ever reaching a
+    // pixel that is being captured: the scrim would otherwise be baked into
+    // every frame, not just the first, if this landed even slightly off.
+    //
+    // Derived from the same logical monitor rectangle the window is placed with,
+    // so the two agree by construction rather than by both happening to be
+    // right. That is the whole reason this conversion is tolerable here at all -
+    // an earlier version measured the window one way and the hole another, and
+    // the frame sat nowhere near the drag.
+    let hole = LogicalRegion {
+        x: region.x - monitor.x - SCROLL_OUTLINE_CLEARANCE,
+        y: region.y - monitor.y - SCROLL_OUTLINE_CLEARANCE,
+        width: region.width + SCROLL_OUTLINE_CLEARANCE * 2.0,
+        height: region.height + SCROLL_OUTLINE_CLEARANCE * 2.0,
+    };
+    // The controls are cut out too. They are a window of their own sitting under
+    // this one, and both are always on top - among windows that are, the last
+    // one raised wins, so the backdrop dimmed the Stop button along with the
+    // screen. Re-raising the controls was the first attempt and did not hold;
+    // leaving a hole where they are does not depend on window order at all.
+    let controls = LogicalRegion {
+        x: bar.x - monitor.x,
+        y: bar.y - monitor.y,
+        width: bar.width,
+        height: bar.height,
+    };
+
+    let script = format!(
+        "window.__SCROLL_OUTLINE__ = {{ \
+           hole: {{ x: {}, y: {}, width: {}, height: {} }}, \
+           controls: {{ x: {}, y: {}, width: {}, height: {} }} \
+         }};",
+        hole.x, hole.y, hole.width, hole.height,
+        controls.x, controls.y, controls.width, controls.height
+    );
+
+    // The window *is* the frame, and it is placed at birth rather than moved
+    // afterwards. Both matter, and both were learned by getting them wrong.
+    //
+    // *Is the frame*: it covered the whole monitor at first, with the rectangle
+    // passed down to be drawn at the right place inside it - which meant
+    // translating virtual-desktop coordinates into the window's own CSS pixels,
+    // exactly the conversion this codebase keeps to one place for a reason. It
+    // came out misaligned. There is nothing to convert if the window is the
+    // rectangle: if the capture is in the right place, so is the outline.
+    //
+    // *At birth*: the builder takes logical coordinates, which is what a region
+    // already is, so this needs no conversion either. Positioning it after
+    // creation does: `set_position` converts through the scale factor of the
+    // monitor the window is currently on, and a window created hidden at a
+    // default position has not landed anywhere meaningful yet. It ended up the
+    // wrong size in the wrong place - and being in the wrong place meant it
+    // overlapped the area being captured, put a motionless rectangle in every
+    // frame, and stopped the stitcher matching anything at all. The capture came
+    // out one frame tall.
     let outline = WebviewWindowBuilder::new(
         app,
         SCROLL_OUTLINE_LABEL,
         WebviewUrl::App("index.html".into()),
     )
     .title("Scrolling capture")
+    .initialization_script(&script)
+    .position(monitor.x, monitor.y)
+    .inner_size(monitor.width, monitor.height)
     .decorations(false)
     .transparent(true)
     .always_on_top(true)
@@ -573,30 +643,31 @@ fn show_scroll_outline<R: Runtime>(app: &AppHandle<R>, region: LogicalRegion) ->
     // Never takes focus: the window the user is scrolling has to keep it, or
     // the wheel and the keyboard go somewhere they were not aimed.
     .focused(false)
+    // Hidden until it has painted. On Windows a new WebView2 window is drawn as
+    // an opaque black rectangle first, and this one sits over the picture.
+    .visible(false)
     .build()
     .map_err(|e| e.to_string())?;
 
-    // The window *is* the frame, placed straight from the same rectangle the
-    // frames are grabbed from.
-    //
-    // It covered the whole monitor at first, with the rectangle passed down to
-    // be drawn at the right place inside it - and that meant translating
-    // virtual-desktop coordinates into the window's own CSS pixels, which is
-    // exactly the kind of conversion this codebase keeps to one place for a
-    // reason. It came out misaligned. There is nothing to convert if the window
-    // is the rectangle: if the capture is in the right place, so is the outline,
-    // because both are the same numbers.
-    let _ = outline.set_position(tauri::LogicalPosition::new(
-        region.x - SCROLL_OUTLINE_CLEARANCE,
-        region.y - SCROLL_OUTLINE_CLEARANCE,
-    ));
-    let _ = outline.set_size(tauri::LogicalSize::new(
-        region.width + SCROLL_OUTLINE_CLEARANCE * 2.0,
-        region.height + SCROLL_OUTLINE_CLEARANCE * 2.0,
-    ));
     outline
         .set_ignore_cursor_events(true)
         .map_err(|e| e.to_string())?;
+
+    // Revealed from here, on a timer, rather than by the window telling us it
+    // has painted. Asking it to show itself after a frame or two is the pattern
+    // the main window uses and it left this one invisible for good: a hidden
+    // window has no surface being composited, so `requestAnimationFrame` inside
+    // it may never run at all, and nothing was ever going to call `show`.
+    //
+    // A timer cannot know when the paint happened, so it is set long enough to
+    // cover it. Overshooting costs nothing here - the first frame has already
+    // been grabbed by this point, so anything still unpainted is a flicker on
+    // screen rather than a black band in the picture.
+    let reveal = outline.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(OUTLINE_REVEAL).await;
+        let _ = reveal.show();
+    });
 
     Ok(())
 }
@@ -630,24 +701,27 @@ pub async fn begin_scroll_capture<R: Runtime>(
         height: region.height,
     };
 
+    let mut placement = None;
     if let Some(overlay) = app.get_webview_window(OVERLAY_LABEL) {
         let monitor = overlay
             .current_monitor()
             .ok()
             .flatten()
             .ok_or_else(|| "no monitor available for the scrolling capture".to_string())?;
-        let monitor_area = LogicalRegion {
+        let area = LogicalRegion {
             x: monitor.position().x as f64 / scale,
             y: monitor.position().y as f64 / scale,
             width: monitor.size().width as f64 / scale,
             height: monitor.size().height as f64 / scale,
         };
-
-        show_scroll_outline(&app, virtual_region)?;
-
-        let (x, y) = scroll_bar_position(monitor_area);
+        let (x, y) = scroll_bar_position(area);
         let _ = overlay.set_size(tauri::LogicalSize::new(SCROLL_BAR_SIZE.0, SCROLL_BAR_SIZE.1));
         let _ = overlay.set_position(tauri::LogicalPosition::new(x, y));
+
+        placement = Some((
+            area,
+            LogicalRegion { x, y, width: SCROLL_BAR_SIZE.0, height: SCROLL_BAR_SIZE.1 },
+        ));
     }
 
     // The picker filled the screen a moment ago; grabbing before the compositor
@@ -656,8 +730,9 @@ pub async fn begin_scroll_capture<R: Runtime>(
     drain_main_thread_blocking(&app);
     tokio::time::sleep(COMPOSITOR_SETTLE).await;
 
+    let handle = app.clone();
     off_thread(move || {
-        let state = app.state::<AppState>();
+        let state = handle.state::<AppState>();
         let first = to_string_err(state.capture.capture_region(virtual_region))?;
 
         let stitcher = to_string_err(crate::stitch::Stitcher::new(first.image))?;
@@ -669,7 +744,19 @@ pub async fn begin_scroll_capture<R: Runtime>(
         });
         Ok(())
     })
-    .await
+    .await?;
+
+    // Only now, with the first frame already taken. A freshly created WebView2
+    // window is an opaque black rectangle until the webview inside it has
+    // painted, and this one is placed over the very area being captured - so
+    // built any earlier it went into the first frame as a black band, and every
+    // later offset is measured against that frame. It is created hidden too, and
+    // reveals itself once it has drawn, which is what keeps the black off the
+    // screen rather than merely out of the picture.
+    if let Some((area, bar)) = placement {
+        show_scroll_outline(&app, area, virtual_region, bar)?;
+    }
+    Ok(())
 }
 
 /// Open the picker in scrolling mode.

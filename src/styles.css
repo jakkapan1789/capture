@@ -1355,11 +1355,33 @@ button {
    point - it sits over the content being captured. */
 .scroll-outline {
   position: fixed;
-  inset: 0;
+  /* Marching ants: a solid white line with a dashed one over it, so the frame
+     reads against a bright page and a dark one alike. The dashes were black and
+     are now the app's accent - the white underneath is what carries the
+     contrast, so the top line is free to be a colour. */
   border: 2px solid rgba(255, 255, 255, 0.95);
-  outline: 2px dashed rgba(0, 0, 0, 0.85);
+  outline: 2px dashed var(--blue);
   outline-offset: -2px;
   pointer-events: none;
+}
+
+/* Everything outside the captured area, dimmed. Lighter than the picker's
+   scrim: this one stays up for as long as the scrolling takes, and the page
+   underneath still has to be readable enough to scroll through.
+
+   An SVG rather than divs, because it has to avoid two rectangles at once - see
+   ScrollOutline. The shape is drawn far larger than any screen and clipped by
+   the window, which saves measuring the viewport just to fill it. */
+.scroll-scrim {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.scroll-scrim path {
+  fill: rgba(0, 0, 0, 0.35);
 }
 
 /* ---------- scrolling capture controls ---------- */

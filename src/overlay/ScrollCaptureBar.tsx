@@ -19,10 +19,18 @@ import type { ScrollProgress } from "../lib/ipc";
  * How often to take a frame.
  *
  * Fast enough that an ordinary scroll flick still overlaps the previous frame -
- * lose the overlap and the stitcher has nothing to line up against - and slow
- * enough that each grab has finished long before the next is due.
+ * lose the overlap and the stitcher has nothing to line up against, and the
+ * content in between is simply missing from the finished image.
+ *
+ * It was 300ms, which is comfortable when a grab takes a few milliseconds. A
+ * grab is a whole-monitor capture though, and on a large display that is not
+ * cheap: fall behind and the *effective* interval is however long the capture
+ * takes, which is exactly when the overlap is lost. Asking more often costs CPU
+ * during the seconds a capture is running and buys back the margin. The guard
+ * below means a slow machine simply takes frames as fast as it can rather than
+ * queueing them up.
  */
-const FRAME_INTERVAL = 300;
+const FRAME_INTERVAL = 180;
 
 interface Props {
   onFrame: () => Promise<ScrollProgress>;
@@ -95,7 +103,9 @@ export default function ScrollCaptureBar({ onFrame, onStop, onCancel }: Props) {
       <div className="scroll-bar-status">
         <strong>{stopping ? "Saving…" : "Scroll the page"}</strong>
         <span>
-          {lost ? "Scrolled too fast - part was missed" : `${height}px captured`}
+          {lost
+            ? "Scrolled too fast - part was missed"
+            : `${height}px captured \u00b7 Esc to cancel`}
         </span>
       </div>
 
