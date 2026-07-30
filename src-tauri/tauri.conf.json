@@ -14,9 +14,9 @@
       {
         "label": "main",
         "title": "FITS Capture",
-        "width": 1070,
+        "width": 870,
         "height": 570,
-        "minWidth": 1070,
+        "minWidth": 870,
         "minHeight": 570,
         "theme": "Dark",
         "backgroundColor": "#16171a",

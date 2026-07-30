@@ -583,11 +583,27 @@ row *needs* rather than what the window happens to give it:
 | blur region selected | 861px |
 | **step badge selected** | **866px** |
 
-866px plus the 143px history strip is 1009px before anything is clipped, and
-`minWidth = 1070` leaves headroom for the step-selected-while-cropping
-combination the harness cannot reach. The row scrolls sideways by design, so
-exceeding it is not a failure - but the pinned capture group starts being
-clipped rather than staying pinned once the overflow grows.
+866px plus the 143px history strip is 1009px before anything is clipped. The
+floor is nonetheless set **below** that, at `minWidth = 870`, which is a
+deliberate trade rather than a stale number: the window has to sit beside other
+things on a laptop screen, and the state that needs 1009px is not the state it
+spends its time in.
+
+What that costs, in the row's own terms - 870px leaves the toolbar 727px:
+
+| state | needs | at the 870px floor |
+|---|---|---|
+| nothing selected, or the crop tool with no box | 636px | fits |
+| text selected | 836px | scrolls |
+| crop drawn, Apply/Cancel showing | 844px | scrolls |
+| blur region selected | 861px | scrolls |
+| step badge selected | 866px | scrolls, by 139px |
+
+The row scrolls sideways by design, so this is degradation rather than breakage -
+but the pinned capture group is overlapped rather than staying pinned once the
+overflow is that large. Widen the window and it comes back. Raise the floor to
+1009px if that ever stops being an acceptable trade; the measurements above are
+what to raise it against.
 
 Zoom is deliberately **not** in this row. It is the one control that changes how
 the picture is looked at rather than what the picture is, and every image viewer
