@@ -3,7 +3,7 @@
  *
  * The stage works entirely in **image pixel space** and is scaled to fit the
  * viewport. That means annotation coordinates never depend on window size or zoom,
- * and exporting at full resolution is just `pixelRatio: 1 / fitScale`.
+ * and exporting at full resolution is just `pixelRatio: 1 / viewScale`.
  *
  * "Viewport" here means the crop rectangle when one is set, or the whole image
  * otherwise. The content layer is offset by `-viewport.x/-viewport.y`, so cropping
@@ -28,6 +28,8 @@ import {
 
 import {
   CopyIcon,
+  MinusIcon,
+  PlusIcon,
   DownloadIcon,
   EnhanceIcon,
   ImageIcon,
@@ -44,6 +46,7 @@ import {
 } from "../lib/images";
 import type { ObjectClipboard } from "../App";
 import ContextMenu from "../components/ContextMenu";
+import { withoutCutChrome } from "./cutChrome";
 import { formatLabel, scanCanvas } from "../lib/barcode";
 import {
   readCaptureImage,
@@ -114,6 +117,19 @@ const SHORTCUTS: Record<string, Tool> = {
   q: "scan",
 };
 
+/**
+ * Zoom limits, as multiples of fit-to-window.
+ *
+ * The floor is the fit itself: zooming out further only surrounds a picture
+ * that already fits with more empty space. The ceiling is well past useful on
+ * any capture and exists so a runaway trackpad gesture cannot allocate a canvas
+ * the size of a wall.
+ */
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 8;
+/** One notch of the zoom buttons and the keyboard shortcuts. */
+const ZOOM_STEP = 1.25;
+
 /** Tools whose selection box the transformer can resize. */
 const RESIZABLE = new Set(["rect", "highlight", "ellipse", "blur", "image", "fill"]);
 
@@ -148,6 +164,33 @@ function draftBounds(draft: Draft): RectBounds {
     y: Math.min(draft.startY, draft.y),
     width: Math.abs(draft.x - draft.startX),
     height: Math.abs(draft.y - draft.startY),
+  };
+}
+
+/**
+ * A rectangle rounded to whole image pixels.
+ *
+ * Pointer positions become image coordinates by dividing by `viewScale`, so a
+ * dragged rectangle is almost always fractional - 413.27 rather than 413. For a
+ * shape that is drawn as vectors this does not matter, but for anything that
+ * *copies pixels* it matters twice over: the copy starts part-way into a source
+ * pixel, so the browser resamples it and the result comes out soft; and the
+ * canvas it lands in is a whole number of pixels while the annotation asking to
+ * draw it is not, so it is then rescaled by a fraction of a pixel on top.
+ *
+ * Snapped, the source offset and the destination size are both integers, and
+ * the copy is exact.
+ */
+function snapToPixels(bounds: RectBounds): RectBounds {
+  const x = Math.round(bounds.x);
+  const y = Math.round(bounds.y);
+  return {
+    x,
+    y,
+    // Rounding the far edge rather than the width keeps the rectangle where it
+    // was drawn instead of letting it creep as both edges round independently.
+    width: Math.round(bounds.x + bounds.width) - x,
+    height: Math.round(bounds.y + bounds.height) - y,
   };
 }
 
@@ -187,6 +230,18 @@ export default function Editor({
   const [draft, setDraft] = useState<Draft | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [fitScale, setFitScale] = useState(1);
+  /**
+   * How far in the user has zoomed, as a multiple of fit-to-window.
+   *
+   * Kept apart from `fitScale` rather than folded into it, because the two mean
+   * different things and change for different reasons: the fit is recomputed
+   * whenever the window resizes, and doing that must not throw away where the
+   * user had zoomed to. `viewScale` below is what everything on screen uses.
+   *
+   * Never below 1. Zooming out past the fit would only add empty space around a
+   * picture that already fits.
+   */
+  const [zoom, setZoom] = useState(1);
   /**
    * Style for newly drawn annotations, and the value the toolbar shows.
    *
@@ -352,6 +407,67 @@ export default function Editor({
    * it exactly as it looked on screen.
    */
   const naturalScale = 1 / Math.max(1, meta.scaleFactor);
+
+  /**
+   * The scale everything on screen is actually drawn at.
+   *
+   * Every coordinate that crosses between the screen and the picture goes
+   * through this one number - the stage, the pointer maths, the stroke widths
+   * that must stay a constant thickness, the text editor overlaid on the canvas.
+   * `fitScale` alone was that number before there was a zoom, so anywhere it is
+   * still used for drawing is a bug waiting to be found.
+   */
+  const viewScale = fitScale * zoom;
+
+  /**
+   * Zoom, keeping the point under the cursor where it is.
+   *
+   * Anchoring matters more than it sounds: zooming about the centre of a tall
+   * capture walks whatever you were looking at off the screen, and on a
+   * scrolling capture that can be several screens away by the second step.
+   * The scroll position is corrected after the browser has laid the larger
+   * canvas out, which is what the frame callback is waiting for.
+   */
+  /**
+   * Ctrl or Cmd plus the wheel zooms; the wheel on its own scrolls.
+   *
+   * The same division every image editor makes, and the one a trackpad's pinch
+   * gesture arrives as - browsers report a pinch as a wheel event with
+   * `ctrlKey` set, so pinch-to-zoom works without a line of its own.
+   */
+  const onCanvasWheel = (event: React.WheelEvent) => {
+    if (!event.ctrlKey && !event.metaKey) return;
+    event.preventDefault();
+    // Exponential, so each notch feels the same size at every zoom level - a
+    // fixed step is barely visible when zoomed out and a leap when zoomed in.
+    const factor = Math.exp(-event.deltaY / 320);
+    zoomAbout(zoom * factor, event.clientX, event.clientY);
+  };
+
+  const zoomAbout = useCallback(
+    (next: number, clientX?: number, clientY?: number) => {
+      const area = containerRef.current;
+      const target = Math.min(Math.max(next, MIN_ZOOM), MAX_ZOOM);
+
+      setZoom((current) => {
+        if (!area || target === current) return target;
+
+        const rect = area.getBoundingClientRect();
+        const anchorX = clientX === undefined ? rect.width / 2 : clientX - rect.left;
+        const anchorY = clientY === undefined ? rect.height / 2 : clientY - rect.top;
+        const contentX = area.scrollLeft + anchorX;
+        const contentY = area.scrollTop + anchorY;
+        const ratio = target / current;
+
+        requestAnimationFrame(() => {
+          area.scrollLeft = contentX * ratio - anchorX;
+          area.scrollTop = contentY * ratio - anchorY;
+        });
+        return target;
+      });
+    },
+    [],
+  );
 
   // Fit the visible area into the space available, never magnifying past its
   // natural on-screen size.
@@ -594,17 +710,19 @@ export default function Editor({
         // Read the scale off the stage for the same reason `exportBlob` does:
         // it is what was actually rendered, whatever the state says.
         const scale = stage.scaleX() || 1;
-        return stage.toCanvas({
-          // Konva wants absolute stage coordinates; annotations are in image
-          // coordinates, which the viewport offset sits between.
-          x: (bounds.x - viewport.x) * scale,
-          y: (bounds.y - viewport.y) * scale,
-          width: bounds.width * scale,
-          height: bounds.height * scale,
-          // Undo the fit-to-window scale so the piece is cut at the capture's
-          // native resolution rather than at screen resolution.
-          pixelRatio: 1 / scale,
-        });
+        return withoutCutChrome(stage, () =>
+          stage.toCanvas({
+            // Konva wants absolute stage coordinates; annotations are in image
+            // coordinates, which the viewport offset sits between.
+            x: (bounds.x - viewport.x) * scale,
+            y: (bounds.y - viewport.y) * scale,
+            width: bounds.width * scale,
+            height: bounds.height * scale,
+            // Undo the fit-to-window scale so the piece is cut at the capture's
+            // native resolution rather than at screen resolution.
+            pixelRatio: 1 / scale,
+          }),
+        );
       } finally {
         overlay?.show();
         setSelectedIds(previousSelection);
@@ -654,6 +772,32 @@ export default function Editor({
     },
     [annotations, externalImages, pieceImages, meta.id, onClipboardChange, onNotify],
   );
+
+  /**
+   * The selected fresh cuts nobody has touched, and the holes they made.
+   *
+   * A piece still sitting on its own hole is showing the picture back to
+   * itself: the capture looks untouched, but it carries two objects that cancel
+   * each other out, and a stray drag later would tear a white rectangle into
+   * it. Anything that amounts to walking away from such a cut should take the
+   * pair with it - clicking elsewhere does, and so does pasting, which is just
+   * as much a decision to do something else instead.
+   */
+  const unmovedCutIds = useCallback((): Set<string> => {
+    const doomed = new Set<string>();
+    for (const annotation of annotations) {
+      if (!selectedIds.includes(annotation.id) || !isUnmovedPiece(annotation)) continue;
+      doomed.add(annotation.id);
+      if (
+        annotation.type === "image" &&
+        annotation.source.kind === "piece" &&
+        annotation.source.holeId
+      ) {
+        doomed.add(annotation.source.holeId);
+      }
+    }
+    return doomed;
+  }, [annotations, selectedIds]);
 
   /**
    * Paste the copied objects, with their top-left corner at `at` when given
@@ -707,6 +851,16 @@ export default function Editor({
           // Without pixels the original reference is kept: it still draws for as
           // long as that file is there, which beats rendering nothing.
         }
+
+        // Whichever capture it landed in, a pasted copy owns no hole. Cloning
+        // the annotation carried `holeId` across, which pointed the copy at the
+        // white rectangle the *original* cut left behind - so withdrawing the
+        // copy would have taken the original's hole out from under it, exposing
+        // a cut the user had not touched. Nothing was cut where a paste lands.
+        if (copy.type === "image" && copy.source.kind === "piece") {
+          delete copy.source.holeId;
+        }
+
         copies.push(copy as Annotation);
       }
 
@@ -726,11 +880,23 @@ export default function Editor({
             .catch((error) => console.error("could not store pasted cut-out", error));
         }
       }
-      replaceAll([...annotations, ...copies]);
+      // Withdraw the untouched cut this paste is stepping away from, in the same
+      // mutation that adds the copies - so it is one undo step, and so the paste
+      // is not computed against a list a separate `replaceAll` had already
+      // changed. Left behind, that cut is an invisible piece over a white hole
+      // that only shows itself later, as a frame around something the user never
+      // moved.
+      const doomed = unmovedCutIds();
+      const surviving =
+        doomed.size > 0
+          ? annotations.filter((annotation) => !doomed.has(annotation.id))
+          : annotations;
+
+      replaceAll([...surviving, ...copies]);
       setSelectedIds(copies.map((copy) => copy.id));
       return true;
     },
-    [annotations, clipboard, meta.id, replaceAll, setSelectedIds, unit],
+    [annotations, clipboard, meta.id, replaceAll, setSelectedIds, unit, unmovedCutIds],
   );
 
   /**
@@ -750,32 +916,21 @@ export default function Editor({
   );
 
   /**
-   * Withdraw a cut that was made and then left alone.
+   * Withdraw a cut that was made and then left alone, on clicking away from it.
    *
-   * A piece still sitting on its own hole is showing the picture back to itself:
-   * the capture looks untouched, but it now carries two objects that cancel each
-   * other out, and a stray drag later would tear a white rectangle into it. So
-   * clicking away from an untouched cut takes both back out.
+   * The reasoning lives on `unmovedCutIds`; pasting withdraws the same pair for
+   * the same reason, and does it inside its own mutation so that the two cannot
+   * fight over one `annotations` snapshot.
    *
    * Only ever the piece the click is leaving, and only while it is exactly where
    * it was cut - a piece that has been moved by even a pixel is deliberate work
    * and is left alone. One mutation, so undo restores the pair together.
    */
   const abandonUnmovedCut = useCallback(() => {
-    const stale = annotations.filter(
-      (annotation) => selectedIds.includes(annotation.id) && isUnmovedPiece(annotation),
-    );
-    if (stale.length === 0) return;
-
-    const doomed = new Set<string>();
-    for (const piece of stale) {
-      doomed.add(piece.id);
-      if (piece.type === "image" && piece.source.kind === "piece" && piece.source.holeId) {
-        doomed.add(piece.source.holeId);
-      }
-    }
+    const doomed = unmovedCutIds();
+    if (doomed.size === 0) return;
     replaceAll(annotations.filter((annotation) => !doomed.has(annotation.id)));
-  }, [annotations, selectedIds, replaceAll]);
+  }, [annotations, replaceAll, unmovedCutIds]);
 
   /**
    * Move every selected object by the same offset.
@@ -823,6 +978,26 @@ export default function Editor({
       if (editingId) return;
       const target = event.target as HTMLElement | null;
       if (target && ["INPUT", "TEXTAREA"].includes(target.tagName)) return;
+
+      // Zoom, on the combinations every other app uses. `=` as well as `+`,
+      // because the key is only a plus with Shift held and nobody holds it.
+      if (event.metaKey || event.ctrlKey) {
+        if (event.key === "=" || event.key === "+") {
+          event.preventDefault();
+          zoomAbout(zoom * ZOOM_STEP);
+          return;
+        }
+        if (event.key === "-" || event.key === "_") {
+          event.preventDefault();
+          zoomAbout(zoom / ZOOM_STEP);
+          return;
+        }
+        if (event.key === "0") {
+          event.preventDefault();
+          zoomAbout(1);
+          return;
+        }
+      }
 
       // Undo/redo. Cmd+Shift+Z is the mac redo; Ctrl+Y is the Windows one.
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
@@ -931,6 +1106,8 @@ export default function Editor({
     cropping,
     applyCrop,
     cancelCrop,
+    zoom,
+    zoomAbout,
   ]);
 
   /* ---------- pointer ---------- */
@@ -1026,11 +1203,11 @@ export default function Editor({
       const rect = container.getBoundingClientRect();
       const clamp = (value: number, max: number) => Math.min(Math.max(value, 0), max);
       return {
-        x: clamp((event.clientX - rect.left) / fitScale + viewport.x, meta.width),
-        y: clamp((event.clientY - rect.top) / fitScale + viewport.y, meta.height),
+        x: clamp((event.clientX - rect.left) / viewScale + viewport.x, meta.width),
+        y: clamp((event.clientY - rect.top) / viewScale + viewport.y, meta.height),
       };
     },
-    [fitScale, viewport.x, viewport.y, meta.width, meta.height],
+    [viewScale, viewport.x, viewport.y, meta.width, meta.height],
   );
 
   /** Ids of annotations whose rendered bounds intersect `bounds`. */
@@ -1129,9 +1306,15 @@ export default function Editor({
         const holeId = createId();
         const pieceId = createId();
 
+        // Snapped to whole image pixels, and the *same* rectangle is used for
+        // the raster, the hole and the piece. A cut copies pixels rather than
+        // describing a shape, so a fractional rectangle would have it resampled
+        // on the way out and rescaled on the way back in - see `snapToPixels`.
+        const cut = snapToPixels(bounds);
+
         // Snapshot *before* the hole and the piece are added, or the cut would
         // contain the white rectangle it is about to leave behind.
-        const canvas = rasterizeRegion(bounds);
+        const canvas = rasterizeRegion(cut);
         if (!canvas) return;
 
         // The canvas is a valid image source in its own right, so the piece
@@ -1149,16 +1332,16 @@ export default function Editor({
 
         replaceAll([
           ...annotations,
-          { id: holeId, type: "fill", ...bounds, fill: "#ffffff" },
+          { id: holeId, type: "fill", ...cut, fill: "#ffffff" },
           {
             id: pieceId,
             type: "image",
-            ...bounds,
+            ...cut,
             source: {
               kind: "piece",
               captureId: meta.id,
               pieceId,
-              origin: { x: bounds.x, y: bounds.y },
+              origin: { x: cut.x, y: cut.y },
               holeId,
             },
           },
@@ -1435,20 +1618,22 @@ export default function Editor({
     overlay?.hide();
 
     try {
-      // Read the scale off the stage rather than from `fitScale` state. Leaving
+      // Read the scale off the stage rather than from `viewScale` state. Leaving
       // crop mode above changes the viewport, and the state that describes it is
-      // only recomputed in a layout effect - so `fitScale` can still hold the
+      // only recomputed in a layout effect - so `viewScale` can still hold the
       // previous value at this exact moment. `stage.scaleX()` is whatever was
       // actually rendered, which makes the output exactly viewport-sized either way.
       const scale = stage.scaleX() || 1;
-      const dataUrl = stage.toDataURL({ pixelRatio: 1 / scale, mimeType: "image/png" });
+      const dataUrl = withoutCutChrome(stage, () =>
+        stage.toDataURL({ pixelRatio: 1 / scale, mimeType: "image/png" }),
+      );
       const response = await fetch(dataUrl);
       return await response.blob();
     } finally {
       overlay?.show();
       setSelectedIds(previousSelection);
     }
-  }, [fitScale, selectedIds, setSelectedIds]);
+  }, [viewScale, selectedIds, setSelectedIds]);
 
   const editing = annotations.find(
     (annotation) => annotation.id === editingId && annotation.type === "text",
@@ -1607,14 +1792,22 @@ export default function Editor({
         actions={actions}
       />
 
-      <div className="canvas-area" ref={containerRef}>
-        <div className="canvas-frame" style={{ width: viewport.width * fitScale }}>
+      {/* Scrollable only once there is something to scroll to. Left scrollable
+          at the fit, a scrollbar appearing would shrink the area, which shrinks
+          the fit, which removes the scrollbar - a loop the fit maths cannot
+          settle out of. */}
+      <div
+        className={zoom > 1 ? "canvas-area zoomed" : "canvas-area"}
+        ref={containerRef}
+        onWheel={onCanvasWheel}
+      >
+        <div className="canvas-frame" style={{ width: viewport.width * viewScale }}>
           <Stage
             ref={stageRef}
-            width={viewport.width * fitScale}
-            height={viewport.height * fitScale}
-            scaleX={fitScale}
-            scaleY={fitScale}
+            width={viewport.width * viewScale}
+            height={viewport.height * viewScale}
+            scaleX={viewScale}
+            scaleY={viewScale}
             onMouseDown={onStageMouseDown}
             onContextMenu={onStageContextMenu}
             style={{
@@ -1813,8 +2006,9 @@ export default function Editor({
                             : undefined
                         }
                         externalImage={externalImages.get(annotation.id)}
+                        selected={isSelected}
                         draggable={draggableNow}
-                        strokeScale={1 / fitScale}
+                        strokeScale={1 / viewScale}
                         onChange={(patch) => update(annotation.id, patch)}
                       />
                     );
@@ -1830,7 +2024,7 @@ export default function Editor({
                         // Only visible while cropping; the rest of the time the
                         // crop is expressed by what the stage shows at all.
                         stroke={cropping ? "#ffffff" : undefined}
-                        strokeWidth={cropping ? 1 / fitScale : 0}
+                        strokeWidth={cropping ? 1 / viewScale : 0}
                         // A shape with no fill has no hit area, so without this
                         // the crop box could be resized but never dragged.
                         fill={cropping ? "rgba(255,255,255,0.001)" : undefined}
@@ -1926,7 +2120,7 @@ export default function Editor({
                   {...draftBounds(draft)}
                   fill="rgba(59,130,246,0.15)"
                   stroke="#3b82f6"
-                  strokeWidth={1 / fitScale}
+                  strokeWidth={1 / viewScale}
                   listening={false}
                 />
               )}
@@ -1971,7 +2165,7 @@ export default function Editor({
                   <Rect
                     {...draftBounds(draft)}
                     stroke={style.highlightColor}
-                    strokeWidth={1 / fitScale}
+                    strokeWidth={1 / viewScale}
                     dash={[6 * unit, 4 * unit]}
                     listening={false}
                   />
@@ -2007,15 +2201,15 @@ export default function Editor({
               style={{
                 // Matches TextShape: the plate grows outwards from the words, so
                 // the glyphs stay put whether it is on or off.
-                left: (editing.x - viewport.x) * fitScale - textPad(editing) * fitScale,
-                top: (editing.y - viewport.y) * fitScale - textPad(editing) * fitScale,
-                padding: textPad(editing) * fitScale,
+                left: (editing.x - viewport.x) * viewScale - textPad(editing) * viewScale,
+                top: (editing.y - viewport.y) * viewScale - textPad(editing) * viewScale,
+                padding: textPad(editing) * viewScale,
                 background: editing.background ?? "transparent",
-                fontSize: editing.fontSize * unit * fitScale,
+                fontSize: editing.fontSize * unit * viewScale,
                 width:
                   editing.boxWidth === undefined
                     ? undefined
-                    : editing.boxWidth * fitScale,
+                    : editing.boxWidth * viewScale,
                 boxSizing: "content-box",
                 whiteSpace: editing.boxWidth === undefined ? "pre" : "pre-wrap",
                 fontFamily: ANNOTATION_FONT,
@@ -2051,6 +2245,48 @@ export default function Editor({
           )}
 
         </div>
+      </div>
+
+      {/* Floating over the picture rather than in the toolbar, and a sibling of
+          the scrolling area rather than a child of it, so it stays put while the
+          picture moves under it.
+
+          Zoom is the one control here that changes how the picture is *looked
+          at* rather than what it is - which is the line every image viewer draws
+          by floating it - and the toolbar has a measured width budget that five
+          additions this session had already eaten into. */}
+      <div className="zoom-floating">
+        <button
+          type="button"
+          className="btn icon-only"
+          onClick={() => zoomAbout(zoom / ZOOM_STEP)}
+          disabled={zoom <= MIN_ZOOM}
+          title="Zoom out (Cmd -)"
+          aria-label="Zoom out"
+        >
+          <MinusIcon />
+        </button>
+        {/* Against the capture's own on-screen size, not against the fit, so
+            "100%" means the picture at the size it was taken rather than
+            "however small this window happened to make it". */}
+        <button
+          type="button"
+          className="btn zoom-level"
+          onClick={() => zoomAbout(1)}
+          title="Fit to window (Cmd 0)"
+        >
+          {Math.round((viewScale / naturalScale) * 100)}%
+        </button>
+        <button
+          type="button"
+          className="btn icon-only"
+          onClick={() => zoomAbout(zoom * ZOOM_STEP)}
+          disabled={zoom >= MAX_ZOOM}
+          title="Zoom in (Cmd +)"
+          aria-label="Zoom in"
+        >
+          <PlusIcon />
+        </button>
       </div>
 
       {found && (

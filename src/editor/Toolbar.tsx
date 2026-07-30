@@ -256,20 +256,51 @@ export default function Toolbar({
           {/* An anchor, not a label: typing a value restarts the count from
               here, and the badges after it keep counting on from it. Clearing
               the field - or typing the number already showing - removes the
-              override, going back to plain array order. */}
+              override, going back to plain array order.
+
+              Three deliberate choices, all about being able to *type* in it:
+
+              `text` with `inputMode="numeric"` rather than `type="number"`,
+              because a number input draws native spinner arrows that ate half
+              the width of the box and left a target too narrow to click into.
+
+              Uncontrolled, and committed on Enter or blur rather than on every
+              keystroke. Committing per keystroke meant typing "12" first
+              applied 1 - renumbering every badge after it and pushing an undo
+              entry - and then applied 12. The `key` carries the current value,
+              so anything that changes the number from outside (the -/+ buttons,
+              picking a different badge) remounts the field with it.
+
+              Selecting on focus so the first digit typed replaces what is
+              there, instead of landing beside it. */}
           <input
-            type="number"
+            key={`${selected.id}-${stepNumber ?? ""}`}
+            type="text"
+            inputMode="numeric"
             className="step-number-input"
-            value={stepNumber ?? ""}
-            min={1}
-            onChange={(event) => {
-              const raw = event.target.value;
+            defaultValue={stepNumber ?? ""}
+            onFocus={(event) => event.currentTarget.select()}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                event.currentTarget.blur();
+              }
+              if (event.key === "Escape") {
+                event.currentTarget.value = String(stepNumber ?? "");
+                event.currentTarget.blur();
+              }
+            }}
+            onBlur={(event) => {
+              const raw = event.currentTarget.value.trim();
               if (raw === "") {
                 onStepNumberChange(null);
                 return;
               }
               const value = Number(raw);
-              if (!Number.isNaN(value)) onStepNumberChange(value);
+              // Anything that is not a badge number puts the field back rather
+              // than guessing at what was meant.
+              if (Number.isInteger(value) && value > 0) onStepNumberChange(value);
+              else event.currentTarget.value = String(stepNumber ?? "");
             }}
             title="Set this badge's number - later badges keep counting on from it"
             aria-label="Badge number"

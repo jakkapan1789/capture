@@ -391,10 +391,23 @@ export function persistableAnnotations(annotations: Annotation[]): Annotation[] 
   return annotations.filter((annotation) => !isSessionOnly(annotation));
 }
 
-/** True when a cut-out is still sitting exactly where it was cut from. */
+/**
+ * True when a cut-out is still sitting exactly where it was cut from.
+ *
+ * The hole is part of the test, not just the position. What this identifies is
+ * a *fresh cut nobody has done anything with* - a piece showing the picture back
+ * to itself over the white rectangle it just made - so that clicking away can
+ * withdraw the pair and leave the capture as it was.
+ *
+ * A piece with no hole was never that. A copy pasted from one is the obvious
+ * case: nothing was cut where it landed, so there is no pair to withdraw, and
+ * without this check dragging such a copy onto the coordinates the original was
+ * cut from would silently delete it on the next click.
+ */
 export function isUnmovedPiece(annotation: Annotation): boolean {
   if (annotation.type !== "image" || annotation.source.kind !== "piece") return false;
-  const { origin } = annotation.source;
+  const { origin, holeId } = annotation.source;
+  if (!holeId) return false;
   return annotation.x === origin.x && annotation.y === origin.y;
 }
 

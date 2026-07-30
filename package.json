@@ -1,5 +1,5 @@
 {
-  "name": "capture",
+  "name": "fits-capture",
   "private": true,
   "version": "0.2.0",
   "type": "module",
@@ -33,5 +33,5 @@
   },
   "license": "MIT",
   "author": "Jakkapan Pakeerat",
-  "description": "Screen capture with annotations you can always re-edit."
+  "description": "Internal screen capture and annotation tool for FITS."
 }

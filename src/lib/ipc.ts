@@ -116,6 +116,35 @@ export const captureRegion = (region: Region) =>
 export const captureMonitor = (monitorId: number) =>
   invoke<CaptureMeta>("capture_monitor", { monitorId });
 
+/* ---------- scrolling capture ---------- */
+
+/** What one frame added to a scrolling capture. */
+export interface ScrollProgress {
+  /** Rows added by this frame; 0 means the picture had not moved. */
+  added: number;
+  /** Height of the stitched image so far, in physical pixels. */
+  height: number;
+  /** The frames no longer overlapped, so something was missed. */
+  lost: boolean;
+}
+
+/** Open the region picker in scrolling mode. */
+export const openScrollOverlay = () => invoke<void>("open_scroll_overlay");
+
+/**
+ * Begin a scrolling capture of `region`, in logical pixels relative to the
+ * picker window - the same coordinates `captureRegion` takes.
+ *
+ * The frames never come back over IPC. They are stitched in the backend, and
+ * the UI's only job afterwards is to ask for the next one.
+ */
+export const beginScrollCapture = (region: Region) =>
+  invoke<void>("begin_scroll_capture", { region });
+
+export const addScrollFrame = () => invoke<ScrollProgress>("add_scroll_frame");
+export const finishScrollCapture = () => invoke<CaptureMeta>("finish_scroll_capture");
+export const cancelScrollCapture = () => invoke<void>("cancel_scroll_capture");
+
 export const listGallery = () => invoke<CaptureMeta[]>("list_gallery");
 export const loadGalleryItem = (id: string) =>
   invoke<GalleryItem>("load_gallery_item", { id });

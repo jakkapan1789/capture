@@ -44,7 +44,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.ref_name }}
-          releaseName: Capture ${{ github.ref_name }}
+          releaseName: FITS Capture ${{ github.ref_name }}
           releaseBody: |
             ### Downloads
 

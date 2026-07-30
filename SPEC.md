@@ -80,7 +80,7 @@ Konva filter applied. Move it and it re-samples what is now underneath.
 Annotation coordinates are in **image pixel space** — the physical pixels of the
 PNG, not screen or CSS pixels. The stage is scaled to fit the viewport, so the same
 numbers stay correct at any window size, and export at full resolution is just
-`pixelRatio: 1 / fitScale`.
+`pixelRatio: 1 / viewScale`.
 
 ## Crop, cut-out and pasted images
 
@@ -452,6 +452,45 @@ per-pixel cost more than the encode saved.
 screenshot usefully but cost 3-10x the encode time, and the capture is written
 while the user is waiting to annotate it.
 
+## A synchronous command runs on the main thread
+
+`recognize_text` is an async command wrapped around `spawn_blocking` and
+`open_region_overlay` has to be async at all, both for the same underlying
+reason: a **synchronous** `#[tauri::command]` executes on the main thread, so
+whatever it does stalls the event loop that is drawing the UI. The gallery
+commands had the same problem in smaller pieces, paid constantly rather than
+once - listing walks every capture's JSON on every refresh, which now follows
+every delete and every new capture; opening a capture reads a multi-megabyte
+PNG; a batch delete hands a few hundred paths to the Shell and waits for it.
+
+Reads, listing and deletes therefore go through `off_thread` in `commands.rs`.
+**Writes deliberately do not.** Two `save_annotations` calls landing on
+different pool threads could interleave their `fs::write`s and tear the file,
+where on the main thread they are strictly ordered - and the annotations are the
+one thing in this app that cannot be re-derived from anything else.
+
+Measured on a 300-capture gallery, each capture carrying 30 text annotations,
+release build (`cargo test --release -- --ignored gallery_cost --nocapture`):
+
+| | before | after |
+|---|---|---|
+| `list_items` | 11.2ms | **4.8ms** |
+| `prune_pieces`, per autosave | 0.37ms | 0.37ms |
+
+The listing win is not the file I/O, it is the parse: `GalleryItem` holds
+`annotations` as a `serde_json::Value`, so listing built a whole Value tree for
+every capture's annotations and dropped it one line later. `StoredMeta` names
+only the field the listing wants and serde walks past the rest without
+allocating.
+
+`prune_pieces` was left alone on purpose. It scans the gallery directory on
+every autosave, which sounds alarming and measures at 0.37ms - a 0.06% duty
+cycle against the 600ms autosave. Caching the last live-piece set to skip the
+scan would add state to defend for no gain that anyone could perceive. Worth
+re-measuring on Windows, where a directory scan passes through the antivirus
+filter driver that shaped the delete design, but not worth pre-emptively
+optimising here.
+
 ## A shape with fill, stroke and a shadow costs a whole buffer canvas
 
 Resizing the window redraws the content layer on every frame, so anything that
@@ -524,35 +563,42 @@ that, then the full image.
 
 ## The window's minimum size is measured, not guessed
 
-`minWidth` is derived from the widest the toolbar ever gets, measured in the
-browser rather than reasoned about. It is not the default state: with nothing
-selected the row needs 575px; selecting a text object adds the colour well and
-the size picker for 834px; a step badge selected while a crop is active adds
-Reset crop, which was the widest state at 919px when a Delete button was still in
-the row. Removing it only made that state narrower, so the measured floor still
-holds with room to spare - but re-measure before lowering it further.
+`minWidth` is derived from the widest the toolbar ever gets, measured in a
+headless browser rather than reasoned about, and the measurement is redone
+whenever anything is added to the row. It has drifted twice: once when the OCR
+tool and a text-background button were added without re-measuring - at the stale
+980px the capture buttons were drawn over the size picker - and again when code
+scanning, the crop confirm buttons, the step number field and the blur slider all
+arrived in one session. That is what this rule is for.
 
-The row scrolls sideways by design, so exceeding it is not a failure - but the
-pinned capture group starts getting clipped rather than staying pinned once the
-overflow is large. Screenshotting the widest reachable state put that boundary
-every group's right edge against the pinned capture buttons: at 1090px nothing
-is covered, at 1000px one group is. The widest state is a **step badge selected**
-at 847px, plus the 190px history strip, so `minWidth = 1090` leaves headroom for
-the crop+step combination the harness cannot reach.
+Measured on the real toolbar, forced to `max-content` so the reading is what the
+row *needs* rather than what the window happens to give it:
 
-This had drifted: the OCR tool and a text-background button were both added
-without re-measuring, and at the stale 980px the capture buttons were drawn over
-the size picker. That is what the rule below is for.
-Either way the crop+step state scrolls slightly, rather than every window being
-sized for a state most sessions never enter.
+| toolbar state | width |
+|---|---|
+| nothing selected | 636px |
+| crop tool, no box drawn yet | 636px |
+| text selected | 836px |
+| crop drawn, Apply/Cancel showing | 844px |
+| blur region selected | 861px |
+| **step badge selected** | **866px** |
+
+866px plus the 143px history strip is 1009px before anything is clipped, and
+`minWidth = 1070` leaves headroom for the step-selected-while-cropping
+combination the harness cannot reach. The row scrolls sideways by design, so
+exceeding it is not a failure - but the pinned capture group starts being
+clipped rather than staying pinned once the overflow grows.
+
+Zoom is deliberately **not** in this row. It is the one control that changes how
+the picture is looked at rather than what the picture is, and every image viewer
+floats it for that reason - see the floating control in Editor. Keeping it out
+also keeps 140px out of a budget that had already been overspent twice.
 
 **Height** was never measured at all, and the 520px it sat at was too small:
 the Settings dialog is 538px tall and About with its licence list open is 532px,
 so both were clipped by the window they were shown in. Nothing scrolls there, so
 the buttons at the bottom were simply unreachable. `minHeight = 670` fits them
 with room to spare, and the default height moved with it.
-
-The width floor is the toolbar's widest state - a step badge selected while a crop is active - plus the history strip. Folding the two capture buttons into one dropdown, tightening the toolbar gap, and narrowing the strip to 143px brought that widest state from 901px to 845px and the strip from 190px to 143px, so the floor is 988px and `minWidth = 990`. Below that the pinned buttons overlap: the width is bounded by the toolbar, so it can only come down by making the toolbar smaller, not by lowering the number.
 
 **Re-measure whenever the toolbar gains a control** — adding the ellipse tool
 alone moved it from 883 to 919.

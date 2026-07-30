@@ -393,17 +393,26 @@ button {
 
 /* The step badge's number override. Narrow - it only ever holds a couple of
    digits - and centred, matching the digit it is editing. */
+/* Wide enough to be an obvious place to click and type, and to hold three
+   digits without the text shifting - see the field in Toolbar for why this is
+   a text input rather than a number one. */
 .step-number-input {
-  width: 40px;
+  width: 52px;
   height: 32px;
-  padding: 0 4px;
+  padding: 0 6px;
   border-radius: 7px;
   border: 1px solid var(--line);
   background: var(--panel-2);
   color: var(--text);
   font: inherit;
+  font-weight: 500;
   text-align: center;
   font-variant-numeric: tabular-nums;
+  cursor: text;
+}
+
+.step-number-input:hover {
+  border-color: #444a55;
 }
 
 .step-number-input:focus-visible {
@@ -547,6 +556,8 @@ button {
   flex-direction: column;
   flex: 1;
   min-width: 0;
+  /* Anchors the floating zoom control, which must not scroll with the picture. */
+  position: relative;
 }
 
 .toolbar {
@@ -1028,8 +1039,9 @@ button {
   /* Breathing room on every side. The fit calculation measures the content box,
      so this padding is space the image is never allowed to grow into. */
   padding: 28px;
-  /* The image is always scaled to fit, so a scrollbar here would only ever mean
-     the fit maths was wrong. */
+  /* At the fit there is nothing to scroll to, and a scrollbar would shrink the
+     area, shrink the fit, and remove itself again - see the class swap in
+     Editor. Zoomed in, the picture is larger than the area on purpose. */
   overflow: hidden;
   background:
     repeating-conic-gradient(#1a1b1f 0% 25%, #202226 0% 50%) 50% / 20px 20px;
@@ -1039,9 +1051,53 @@ button {
   position: relative;
   box-shadow: 0 8px 30px rgba(0, 0, 0, 0.5);
   line-height: 0;
+  /* Zoomed in, the frame is deliberately wider than the area it sits in. As a
+     flex item it would otherwise be shrunk back to fit, which is the one thing
+     zoom must not do - the area scrolls instead. */
+  flex-shrink: 0;
   /* Short cross-fade when a capture opens. The editor remounts per capture, so
      this replays by itself; it covers the frame in which layout settles. */
   animation: canvas-in 130ms ease-out;
+}
+
+/* Zoomed in, the frame is larger than the area: scroll to it, and stop
+   stretching it to the centre or the top and left edges become unreachable. */
+.canvas-area.zoomed {
+  overflow: auto;
+  align-items: safe center;
+  justify-content: safe center;
+}
+
+/* Pinned to the bottom-right of the editor, not of the scrolling area - an
+   absolutely positioned child of a scroller travels with the content it is
+   meant to sit still over. Low opacity until reached for, because it sits on
+   the picture and the picture is the point. */
+.zoom-floating {
+  position: absolute;
+  right: 20px;
+  bottom: 20px;
+  display: flex;
+  gap: 6px;
+  padding: 5px;
+  border-radius: 10px;
+  background: rgba(30, 32, 37, 0.92);
+  border: 1px solid var(--line);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  opacity: 0.55;
+  transition: opacity 120ms ease;
+}
+
+.zoom-floating:hover,
+.zoom-floating:focus-within {
+  opacity: 1;
+}
+
+/* Digits change constantly while zooming; a fixed width keeps the buttons
+   either side of them still. */
+.zoom-level {
+  min-width: 62px;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
 }
 
 @keyframes canvas-in {
@@ -1273,17 +1329,14 @@ button {
   border-radius: 50%;
   background: rgba(0, 0, 0, 0.65);
   color: #fff;
-  font-size: 15px;
-  line-height: 1;
   cursor: pointer;
   opacity: 0;
-  /* Flex centring rather than the button's own text-layout padding, which is
-     what was sitting the glyph off to one side. The times sign's own ink
-     still reads a hair high once boxed exactly, hence the 1px nudge. */
+  /* Flex centring an SVG, which needs no optical correction - see the icon in
+     GalleryStrip for why this is not a `&times;` character. */
   display: flex;
   align-items: center;
   justify-content: center;
-  padding-top: 1px;
+  line-height: 0;
 }
 
 .gallery-list li:hover .gallery-delete {
@@ -1292,6 +1345,63 @@ button {
 
 .gallery-delete:hover {
   background: var(--accent);
+}
+
+/* The frame marking the area a scrolling capture is watching.
+
+   Fills its window, because Rust makes the window the frame - see ScrollOutline.
+   Doubled: a white line under a dark dashed one, so it reads against both a
+   bright page and a dark one. The middle stays transparent, which is the whole
+   point - it sits over the content being captured. */
+.scroll-outline {
+  position: fixed;
+  inset: 0;
+  border: 2px solid rgba(255, 255, 255, 0.95);
+  outline: 2px dashed rgba(0, 0, 0, 0.85);
+  outline-offset: -2px;
+  pointer-events: none;
+}
+
+/* ---------- scrolling capture controls ---------- */
+
+/* Fills its window, because the window *is* the bar: Rust shrinks the region
+   picker down to this once the area is chosen. Opaque, unlike the picker it
+   replaces - it sits over whatever the user is scrolling, and a translucent
+   panel over arbitrary content is unreadable. */
+.scroll-bar {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+}
+
+.scroll-bar-status {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.scroll-bar-status strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* Fixed height, so the line changing from a count to a warning does not shuffle
+   the buttons sideways mid-capture. */
+.scroll-bar-status span {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* ---------- region overlay ---------- */

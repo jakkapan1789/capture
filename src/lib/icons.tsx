@@ -248,6 +248,17 @@ export const CropIcon = (props: { size?: number }) => (
   </Svg>
 );
 
+/** A tall page with a downward arrow: capture past the bottom of the screen. */
+export const ScrollCaptureIcon = (props: { size?: number }) => (
+  <Svg {...props}>
+    <rect x="5.5" y="2.5" width="13" height="19" rx="2" />
+    <path d="M9 7 H15" />
+    <path d="M9 10.5 H15" />
+    <path d="M12 14 V19" />
+    <path d="M9.6 16.6 L12 19 L14.4 16.6" />
+  </Svg>
+);
+
 /** Text inside a frame: read the words in this region. */
 export const OcrIcon = (props: { size?: number }) => (
   <Svg {...props}>
