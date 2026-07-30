@@ -88,6 +88,9 @@ pub fn run() {
                 if let Some(window) = reveal.get_webview_window("main") {
                     if !window.is_visible().unwrap_or(true) {
                         let _ = window.show();
+                        // Showing is not activating on Windows, and an inactive
+                        // window's webview never sees a keystroke.
+                        let _ = window.set_focus();
                     }
                 }
             });

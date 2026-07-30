@@ -545,17 +545,38 @@ export default function App() {
    */
   useEffect(() => {
     if (isOverlay) return;
-    let frame = 0;
+
+    // Focused as well as shown, and this is not belt and braces. On Windows
+    // showing a window does not make it the active one, so the webview never
+    // receives a keystroke: every shortcut in the editor - Ctrl+C, Ctrl+V, undo,
+    // the single-letter tool keys - silently does nothing until the user clicks
+    // inside first. The region overlay learned the same lesson (see
+    // `show_overlay`), and creating the main window hidden put it on that path.
+    const reveal = () => {
+      const window = getCurrentWindow();
+      void window
+        .show()
+        .then(() => window.setFocus())
+        .catch((error) => console.error("could not show the main window", error));
+    };
+
+    // Whichever comes first. The frames are the good case - the second one runs
+    // after the paint that follows this commit, so the window appears with
+    // something in it. But a hidden window has no surface being composited, and
+    // `requestAnimationFrame` may simply never run in one: that is what left the
+    // scrolling capture's outline window invisible for good. Here the backstop
+    // in `lib.rs` would eventually catch it, two and a half seconds later, which
+    // is a startup nobody would call working. The timer closes that gap.
+    let inner = 0;
     const outer = requestAnimationFrame(() => {
-      frame = requestAnimationFrame(() => {
-        void getCurrentWindow()
-          .show()
-          .catch((error) => console.error("could not show the main window", error));
-      });
+      inner = requestAnimationFrame(reveal);
     });
+    const fallback = setTimeout(reveal, 400);
+
     return () => {
+      clearTimeout(fallback);
       cancelAnimationFrame(outer);
-      cancelAnimationFrame(frame);
+      cancelAnimationFrame(inner);
     };
   }, [isOverlay]);
 
