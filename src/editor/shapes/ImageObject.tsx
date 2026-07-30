@@ -1,5 +1,6 @@
 import { Group, Image as KonvaImage, Rect } from "react-konva";
-import type { ImageAnnotation } from "../../lib/types";
+import { isUnmovedPiece, type ImageAnnotation } from "../../lib/types";
+import { CUT_CHROME } from "../cutChrome";
 
 /**
  * A free-floating image object.
@@ -26,6 +27,8 @@ interface Props {
   pieceImage?: CanvasImageSource;
   /** Resolved pixels for `external` pastes, if still in memory. */
   externalImage?: CanvasImageSource;
+  /** Drives the marching-ants outline, which marks the selection, not the object. */
+  selected: boolean;
   draggable: boolean;
   /**
    * `1 / fitScale`, the same correction the crop rectangle applies, so the
@@ -42,6 +45,7 @@ export default function ImageObject({
   sourceImage,
   pieceImage,
   externalImage,
+  selected,
   draggable,
   strokeScale,
   onChange,
@@ -58,11 +62,35 @@ export default function ImageObject({
    */
   const floating = source.kind === "external";
 
-  // A cut-out is anything that isn't a paste from outside the capture - both
-  // `capture` (a live rectangle into pixels already on disk) and `piece` (a
-  // flattened cut) were lifted straight out of the picture, so both get
-  // Paint's marching-ants outline instead of the pasted-image drop shadow.
-  const cutOut = !floating;
+  /**
+   * Whether to draw Paint's marching-ants outline around this object.
+   *
+   * A cut-out is anything that isn't a paste from outside the capture - both
+   * `capture` (a live rectangle into pixels already on disk) and `piece` (a
+   * flattened cut) were lifted straight out of the picture, so both qualify
+   * rather than taking the pasted-image drop shadow.
+   *
+   * Two conditions, and both were learned the hard way.
+   *
+   * **Selected**, which is what Paint actually does: the ants mark the
+   * selection you are working on and go the moment you click away. Drawing them
+   * on every cut-out forever meant a pasted copy, and every piece cut earlier in
+   * the session, carried a permanent dashed frame that read as part of the
+   * picture.
+   *
+   * **Lifted**, which selection alone does not cover: a cut selects its piece
+   * immediately, so keying only off selection put a dashed frame on the picture
+   * the instant Cut was used. A piece still sitting on its own hole is showing
+   * the picture back to itself - the capture is meant to look untouched until
+   * something is actually moved, which is the same state `abandonUnmovedCut`
+   * exists to withdraw.
+   *
+   * Between them these also make the outline safe to rasterise around: the
+   * export paths clear the selection first and so get a clean picture for free.
+   * `withoutCutChrome` is still needed for the thumbnail refresh, which
+   * deliberately does not clear the selection.
+   */
+  const cutOut = !floating && selected && !isUnmovedPiece(annotation);
 
   // A cut-out from another capture must draw that capture's pixels, not the
   // ones underneath it here.
@@ -83,7 +111,14 @@ export default function ImageObject({
       x={x}
       y={y}
       draggable={draggable}
-      onDragEnd={(event) => onChange({ x: event.target.x(), y: event.target.y() })}
+      // Landed on a whole image pixel, because this object *is* pixels rather
+      // than a shape: the drag ends wherever the pointer was, which after
+      // dividing by the fit-to-window scale is a fraction, and drawing a bitmap
+      // at a fractional offset makes the browser resample it. A cut-out that was
+      // sharp where it started would go soft the moment it was moved.
+      onDragEnd={(event) =>
+        onChange({ x: Math.round(event.target.x()), y: Math.round(event.target.y()) })
+      }
       onTransformEnd={(event) => {
         // Fold Konva's scale back into width/height so the crop rectangle and
         // any later transform keep working in plain image pixels. Read the
@@ -95,10 +130,10 @@ export default function ImageObject({
         node.scaleX(1);
         node.scaleY(1);
         onChange({
-          x: node.x(),
-          y: node.y(),
-          width: Math.max(8, width * scaleX),
-          height: Math.max(8, height * scaleY),
+          x: Math.round(node.x()),
+          y: Math.round(node.y()),
+          width: Math.max(8, Math.round(width * scaleX)),
+          height: Math.max(8, Math.round(height * scaleY)),
         });
       }}
     >
@@ -119,6 +154,7 @@ export default function ImageObject({
               every frame for no functional gain (see SPEC.md on the cost of a
               shape with fill, stroke and a shadow). */}
           <Rect
+            name={CUT_CHROME}
             width={width}
             height={height}
             stroke="#ffffff"
@@ -126,6 +162,7 @@ export default function ImageObject({
             listening={false}
           />
           <Rect
+            name={CUT_CHROME}
             width={width}
             height={height}
             stroke="#000000"

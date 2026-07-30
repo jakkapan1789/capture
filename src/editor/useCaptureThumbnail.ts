@@ -16,6 +16,7 @@ import type Konva from "konva";
 
 import { saveCaptureThumbnail } from "../lib/ipc";
 import type { Annotation } from "../lib/types";
+import { withoutCutChrome } from "./cutChrome";
 
 /**
  * How long to wait, after the last edit, before regenerating the thumbnail.
@@ -110,7 +111,10 @@ export function useCaptureThumbnail({
         if (longestOnScreenEdge <= 0) return;
         const pixelRatio = THUMB_MAX_EDGE / longestOnScreenEdge;
 
-        const canvas = stage.toCanvas({ pixelRatio });
+        // A cut-out's marching-ants outline is drawn on the content layer, so
+        // hiding the overlay does not remove it - and the strip would show a
+        // dashed rectangle that is not in the picture.
+        const canvas = withoutCutChrome(stage, () => stage.toCanvas({ pixelRatio }));
         canvas.toBlob(
           (blob) => {
             if (!blob) return;

@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 
 import ContextMenu from "../components/ContextMenu";
-import { CopyIcon, FolderIcon, ImageIcon, TrashIcon } from "../lib/icons";
+import { CopyIcon, CrossIcon, FolderIcon, ImageIcon, TrashIcon } from "../lib/icons";
 import type { CaptureMeta } from "../lib/ipc";
 import GalleryThumb from "./GalleryThumb";
 
@@ -174,9 +174,16 @@ function GalleryStrip({
                     type="button"
                     className="gallery-delete"
                     title="Delete capture"
+                    aria-label="Delete capture"
                     onClick={() => onDelete(item.id)}
                   >
-                    &times;
+                    {/* The drawn cross, not a `&times;` character: a glyph
+                        carries the font's own side bearings, so it can only be
+                        nudged towards the middle of the circle, never actually
+                        put there - and the nudge that suits the Mac system font
+                        is wrong for Segoe UI. An SVG on a symmetric viewBox is
+                        centred by construction. */}
+                    <CrossIcon size={12} />
                   </button>
                 </li>
               ))}
