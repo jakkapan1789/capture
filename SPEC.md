@@ -653,7 +653,7 @@ number recorded in one place and applied in another goes stale silently, which
 is what happened - and the Settings dialog then grew again, unmeasured, when
 retention was added.
 
-Measured in a headless browser at the window's own floor:
+Measured in a headless browser:
 
 | dialog | height |
 |---|---|
@@ -661,14 +661,30 @@ Measured in a headless browser at the window's own floor:
 | About, licence list open | 505px |
 | About, collapsed | 334px |
 
-`minHeight = 670`, and the default height with it. Settings breaks down as
-Shortcut 179px, Capture 87px, Storage 175px, plus header, footer and padding.
+Settings breaks down as Shortcut 179px, Capture 87px, Storage 175px, plus
+header, footer and padding.
 
-The floor is no longer the only defence. `.modal` is now bounded at
-`calc(100vh - 48px)` and scrolls, so a dialog taller than its window degrades
-into scrolling instead of cutting off its own footer. That matters beyond small
-screens: Windows display scaling shrinks the logical viewport, so a 150% display
-can be shorter than the floor even on a large monitor.
+**The floor is no longer what keeps those usable, and should not be raised to
+try.** `.modal` is bounded at `calc(100vh - 48px)` and scrolls, so a dialog
+taller than its window degrades into scrolling rather than cutting off its own
+footer. Raising the floor to clear the tallest dialog was tried - 670 - and it
+bought nothing the scrolling had not already bought, while stopping the window
+from sitting small beside other things. `minHeight` is back at **570**, the same
+trade the 870 width floor makes.
+
+What that rests on, measured with Settings open and scrolled to the bottom:
+
+| window | viewport | Done reachable |
+|---|---|---|
+| 570px | 540px | yes |
+| 520px | 490px | yes |
+| 450px | 420px | yes |
+| 400px | 370px | yes |
+
+The toolbar is 59px and pinned to the top, so it never clips regardless. The
+scrolling matters beyond small screens: Windows display scaling shrinks the
+logical viewport, so a 150% display can be shorter than the floor even on a
+large monitor.
 
 **Re-measure whenever the toolbar gains a control, or a dialog gains a row** —
 adding the ellipse tool alone moved the width from 883 to 919, and adding one
