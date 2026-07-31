@@ -1,11 +1,9 @@
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useState } from "react";
 
 import { BackIcon, CropIcon } from "../lib/icons";
 import { appInfo, type AppInfo } from "../lib/ipc";
 
-const AUTHOR = "Jakkapan Pakeerat";
-const SUPPORT_EMAIL = "support@siconsoft.com";
+const AUTHOR = "FITS";
 const TAGLINE = "Screen capture with annotations you can always re-edit.";
 
 /**
@@ -90,23 +88,6 @@ export default function AboutDialog({ onClose, onBack }: Props) {
           <div>
             <dt>Licence</dt>
             <dd>MIT — free to use, modify and share</dd>
-          </div>
-          <div>
-            <dt>Support</dt>
-            <dd>
-              <button
-                type="button"
-                className="link-btn"
-                onClick={() =>
-                  void openUrl(`mailto:${SUPPORT_EMAIL}`).catch((error) =>
-                    console.error("could not open the mail client", error),
-                  )
-                }
-                title="Write to support"
-              >
-                {SUPPORT_EMAIL}
-              </button>
-            </dd>
           </div>
           <div>
             <dt>Platform</dt>

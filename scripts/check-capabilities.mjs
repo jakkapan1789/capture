@@ -46,6 +46,7 @@ const REQUIRED = {
   // getCurrentWindow is a handle rather than a call.
   "api/core": { invoke: null },
   "api/window": { getCurrentWindow: null },
+  "api/webview": { getCurrentWebview: null },
 };
 
 function sourceFiles(dir) {

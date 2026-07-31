@@ -15,6 +15,7 @@
     "core:window:allow-hide",
     "core:window:allow-show",
     "core:window:allow-set-focus",
+    "core:webview:allow-set-webview-focus",
     "core:window:allow-scale-factor",
     "core:window:allow-outer-position",
     "core:window:allow-current-monitor",
@@ -26,9 +27,6 @@
     {
       "identifier": "opener:allow-open-url",
       "allow": [
-        {
-          "url": "mailto:*"
-        },
         {
           "url": "https://*"
         },

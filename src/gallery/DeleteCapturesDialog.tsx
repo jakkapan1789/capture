@@ -1,8 +1,18 @@
-import { useEffect, useMemo, useState } from "react";
+/**
+ * Choosing which captures to delete.
+ *
+ * The dialog names a *cutoff* and lets Rust work out what it covers, rather
+ * than filtering a list of captures itself. It used to do the latter, which
+ * only worked while the frontend held the entire history: now that it holds the
+ * newest few, filtering those would have made "Everything" mean "the sixty on
+ * screen" - and said "All 60 captures will be deleted" while thousands stayed.
+ */
+
+import { useEffect, useState } from "react";
 
 import Select from "../components/Select";
 import { TrashIcon } from "../lib/icons";
-import type { CaptureMeta } from "../lib/ipc";
+import { countCapturesBefore } from "../lib/ipc";
 
 /** Preset cut-offs, plus the two open-ended cases. */
 type Filter = "7d" | "30d" | "90d" | "before" | "all";
@@ -31,28 +41,27 @@ function todayValue(): string {
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 }
 
-/** Captures the current filter would remove. */
-export function matchingCaptures(
-  items: CaptureMeta[],
-  filter: Filter,
-  before: string,
-): CaptureMeta[] {
-  if (filter === "all") return items;
-
-  const cutoff =
-    filter === "before" ? startOfLocalDay(before) : Date.now() - Number(filter.slice(0, -1)) * DAY;
-
-  if (cutoff === null) return [];
-  return items.filter((item) => item.createdAt < cutoff);
+/**
+ * The moment the current filter cuts at: captures taken before it go.
+ *
+ * `null` for "everything", which is not a timestamp at all and is what the
+ * backend takes to mean the whole gallery. `undefined` when the typed date is
+ * not a real one, so nothing is selected and the dialog can say so.
+ */
+export function cutoffFor(filter: Filter, before: string): number | null | undefined {
+  if (filter === "all") return null;
+  if (filter === "before") return startOfLocalDay(before) ?? undefined;
+  return Date.now() - Number(filter.slice(0, -1)) * DAY;
 }
 
 interface Props {
-  items: CaptureMeta[];
-  onDelete: (ids: string[]) => Promise<void>;
+  /** How many captures exist, for the "N of M" the summary reads out. */
+  total: number;
+  onDelete: (cutoff: number | null, expected: number) => Promise<void>;
   onClose: () => void;
 }
 
-export default function DeleteCapturesDialog({ items, onDelete, onClose }: Props) {
+export default function DeleteCapturesDialog({ total, onDelete, onClose }: Props) {
   const [filter, setFilter] = useState<Filter>("30d");
   const [before, setBefore] = useState(todayValue);
   const [busy, setBusy] = useState(false);
@@ -65,17 +74,53 @@ export default function DeleteCapturesDialog({ items, onDelete, onClose }: Props
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose, busy]);
 
-  const matches = useMemo(
-    () => matchingCaptures(items, filter, before),
-    [items, filter, before],
-  );
+  const cutoff = cutoffFor(filter, before);
+
+  /**
+   * How many the cutoff covers, counted by the backend.
+   *
+   * `null` while that is in flight, which is what keeps the summary from
+   * flashing a stale number - and the delete button disabled, so a click cannot
+   * land against a count that has not been worked out yet.
+   */
+  const [matches, setMatches] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (cutoff === undefined) {
+      setMatches(0);
+      return;
+    }
+
+    // Typing in the date field walks through several invalid and valid dates,
+    // so this is debounced and, more importantly, guarded: an earlier count
+    // that resolves late must not overwrite a later one.
+    let current = true;
+    setMatches(null);
+    const timer = setTimeout(() => {
+      void countCapturesBefore(cutoff)
+        .then((count) => {
+          if (current) setMatches(count);
+        })
+        .catch((error) => {
+          console.error("could not count the captures to delete", error);
+          if (current) setMatches(0);
+        });
+    }, 150);
+
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [cutoff]);
 
   const summary =
-    matches.length === 0
-      ? "Nothing matches - no captures will be deleted."
-      : matches.length === items.length
-        ? `All ${items.length} captures will be deleted.`
-        : `${matches.length} of ${items.length} captures will be deleted.`;
+    matches === null
+      ? "Counting..."
+      : matches === 0
+        ? "Nothing matches - no captures will be deleted."
+        : matches === total
+          ? `All ${total} captures will be deleted.`
+          : `${matches} of ${total} captures will be deleted.`;
 
   return (
     <div className="modal-backdrop">
@@ -121,7 +166,7 @@ export default function DeleteCapturesDialog({ items, onDelete, onClose }: Props
 
         {/* Fixed-height slot so the dialog does not resize as the count changes. */}
         <div className="setting-message">
-          <p className={matches.length > 0 ? "setting-warning" : "setting-hint"}>{summary}</p>
+          <p className={matches ? "setting-warning" : "setting-hint"}>{summary}</p>
         </div>
 
         <footer className="modal-footer">
@@ -131,11 +176,14 @@ export default function DeleteCapturesDialog({ items, onDelete, onClose }: Props
           <button
             type="button"
             className="btn danger"
-            disabled={busy || matches.length === 0}
+            disabled={busy || !matches || cutoff === undefined}
             onClick={async () => {
+              // Guarded above, and again here: `cutoff` of `undefined` is an
+              // unreadable date, while `null` is a deliberate "everything".
+              if (!matches || cutoff === undefined) return;
               setBusy(true);
               try {
-                await onDelete(matches.map((item) => item.id));
+                await onDelete(cutoff, matches);
                 onClose();
               } finally {
                 setBusy(false);
@@ -143,7 +191,7 @@ export default function DeleteCapturesDialog({ items, onDelete, onClose }: Props
             }}
           >
             <TrashIcon />
-            <span>{busy ? "Deleting..." : `Delete ${matches.length}`}</span>
+            <span>{busy ? "Deleting..." : `Delete ${matches ?? 0}`}</span>
           </button>
         </footer>
       </div>

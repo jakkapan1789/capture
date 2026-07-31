@@ -15,6 +15,16 @@ use serde::{Deserialize, Serialize};
 /// tools and registration would just fail.
 pub const DEFAULT_HOTKEY: &str = "CommandOrControl+Shift+2";
 
+/// How long captures are kept, in days, unless the user says otherwise.
+///
+/// A capture is ~1.35MB, effectively all of it the original PNG - measured on a
+/// real gallery, where the PNGs were 98.6% of the bytes. At a working rate of
+/// twenty a day that is about 10GB a year, which is a lot to leave on a laptop
+/// nobody asked. Ninety days is long enough that a screenshot anyone still cares
+/// about has been dealt with, and short enough to keep the library to roughly a
+/// gigabyte and a half.
+pub const DEFAULT_KEEP_DAYS: u32 = 90;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -26,6 +36,15 @@ pub struct Settings {
     /// doing, and silently replacing what is in it is not a thing to opt someone
     /// into.
     pub auto_copy_to_clipboard: bool,
+    /// Delete captures older than this many days, or `None` to keep them all.
+    ///
+    /// On by default, which is the one preference here that removes the user's
+    /// own data - so two things make it safe rather than merely convenient.
+    /// Deletions go to the OS trash like every other delete in this app (see
+    /// `storage::remove_files`), so a sweep is recoverable; and the sweep says
+    /// what it did rather than happening silently, because a library that
+    /// quietly shrank would be indistinguishable from one that lost captures.
+    pub keep_days: Option<u32>,
 }
 
 impl Default for Settings {
@@ -33,6 +52,7 @@ impl Default for Settings {
         Self {
             capture_region_hotkey: Some(DEFAULT_HOTKEY.to_string()),
             auto_copy_to_clipboard: false,
+            keep_days: Some(DEFAULT_KEEP_DAYS),
         }
     }
 }
@@ -46,6 +66,23 @@ impl Default for Settings {
 #[serde(rename_all = "camelCase", default)]
 pub struct PreferencesPatch {
     pub auto_copy_to_clipboard: Option<bool>,
+    /// Two nested options, because the value being patched is itself optional
+    /// and the two "nothings" mean opposite things: an absent field is "leave
+    /// retention alone", while an explicit `null` is "keep captures forever".
+    ///
+    /// Plain `Option<Option<u32>>` cannot express that - serde reads `null`
+    /// straight into the *outer* option, so "keep forever" would arrive looking
+    /// exactly like "no change" and silently do nothing. `present` only runs
+    /// when the field is actually there, which is what separates them.
+    #[serde(default, deserialize_with = "present")]
+    pub keep_days: Option<Option<u32>>,
+}
+
+fn present<'de, D>(deserializer: D) -> Result<Option<Option<u32>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<u32>::deserialize(deserializer)?))
 }
 
 impl Settings {
@@ -53,6 +90,20 @@ impl Settings {
         if let Some(value) = patch.auto_copy_to_clipboard {
             self.auto_copy_to_clipboard = value;
         }
+        if let Some(value) = patch.keep_days {
+            self.keep_days = value;
+        }
+    }
+
+    /// The moment before which captures should be swept, in epoch milliseconds.
+    ///
+    /// `None` when retention is off, or when the window is so wide it predates
+    /// the epoch - which would otherwise underflow into a cutoff far in the
+    /// future and take the whole gallery with it.
+    pub fn sweep_cutoff(&self, now_millis: u64) -> Option<u64> {
+        const DAY_MILLIS: u64 = 24 * 60 * 60 * 1000;
+        let days = self.keep_days?;
+        now_millis.checked_sub(u64::from(days) * DAY_MILLIS)
     }
 }
 
@@ -131,10 +182,12 @@ mod tests {
         let mut settings = Settings {
             capture_region_hotkey: Some("Alt+KeyQ".into()),
             auto_copy_to_clipboard: false,
+            keep_days: Some(90),
         };
 
         settings.apply(PreferencesPatch {
             auto_copy_to_clipboard: Some(true),
+            ..PreferencesPatch::default()
         });
         assert!(settings.auto_copy_to_clipboard);
         assert_eq!(
@@ -142,9 +195,15 @@ mod tests {
             Some("Alt+KeyQ"),
             "the hotkey must survive an unrelated preference change"
         );
+        assert_eq!(
+            settings.keep_days,
+            Some(90),
+            "retention must survive an unrelated preference change too"
+        );
 
         settings.apply(PreferencesPatch::default());
         assert!(settings.auto_copy_to_clipboard, "an empty patch changes nothing");
+        assert_eq!(settings.keep_days, Some(90));
     }
 
     /// Settings files written before a preference existed must still load, with
@@ -159,7 +218,53 @@ mod tests {
         let settings = load(&path);
         assert_eq!(settings.capture_region_hotkey.as_deref(), Some("Alt+KeyQ"));
         assert!(!settings.auto_copy_to_clipboard);
+        assert_eq!(
+            settings.keep_days,
+            Some(DEFAULT_KEEP_DAYS),
+            "a file written before retention existed opts into the default"
+        );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The distinction the double option exists for. Getting this wrong makes
+    /// "keep forever" silently do nothing, which is the worst of both: the user
+    /// believes they turned the sweep off and it carries on deleting.
+    #[test]
+    fn an_absent_retention_field_differs_from_an_explicit_null() {
+        let mut settings = Settings::default();
+
+        let absent: PreferencesPatch = serde_json::from_str(r#"{"autoCopyToClipboard":true}"#).unwrap();
+        settings.apply(absent);
+        assert_eq!(
+            settings.keep_days,
+            Some(DEFAULT_KEEP_DAYS),
+            "a patch that does not mention retention must leave it alone"
+        );
+
+        let forever: PreferencesPatch = serde_json::from_str(r#"{"keepDays":null}"#).unwrap();
+        settings.apply(forever);
+        assert_eq!(settings.keep_days, None, "an explicit null turns the sweep off");
+
+        let thirty: PreferencesPatch = serde_json::from_str(r#"{"keepDays":30}"#).unwrap();
+        settings.apply(thirty);
+        assert_eq!(settings.keep_days, Some(30));
+    }
+
+    #[test]
+    fn the_sweep_cutoff_is_a_window_back_from_now() {
+        const DAY: u64 = 24 * 60 * 60 * 1000;
+        let now = 1_700_000_000_000;
+
+        let keeping = Settings { keep_days: Some(90), ..Settings::default() };
+        assert_eq!(keeping.sweep_cutoff(now), Some(now - 90 * DAY));
+
+        let forever = Settings { keep_days: None, ..Settings::default() };
+        assert_eq!(forever.sweep_cutoff(now), None, "retention off sweeps nothing");
+
+        // A window wider than the clock must not wrap around into a cutoff in
+        // the future, which would select the entire gallery.
+        let absurd = Settings { keep_days: Some(u32::MAX), ..Settings::default() };
+        assert_eq!(absurd.sweep_cutoff(now), None, "an underflow must not delete everything");
     }
 }

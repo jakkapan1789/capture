@@ -70,6 +70,18 @@ pub struct GalleryItem {
     pub annotations: serde_json::Value,
 }
 
+/// A window onto the gallery, and how much of it there is.
+///
+/// The strip shows the newest few and says how many exist; sending the whole
+/// list so the frontend could count it is what this exists to stop. `total` is
+/// free here - choosing the window already required listing the directory.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryPage {
+    pub items: Vec<CaptureMeta>,
+    pub total: usize,
+}
+
 pub fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -454,29 +466,143 @@ struct StoredMeta {
     meta: CaptureMeta,
 }
 
-/// All stored captures, newest first.
+/// The order the gallery lists captures in, read from the file name alone.
 ///
-/// Called on every refresh of the history strip, which follows every delete and
-/// every new capture, so its cost is paid constantly rather than once.
-pub fn list_items(dir: &Path) -> Result<Vec<CaptureMeta>> {
-    if !dir.exists() {
-        return Ok(Vec::new());
+/// [`unused_id`] builds every id as `cap-<millis>`, appending `-<n>` only when a
+/// second capture lands inside the same millisecond, so a capture's own name
+/// already carries the key the strip sorts on. That is what lets a listing skip
+/// opening the files it is not going to show: the directory can be put in order
+/// from its entries, and only the window actually being displayed is read.
+///
+/// **The file name is load-bearing because of this.** `save_capture` builds the
+/// id and `meta.created_at` from one value, so the two agree today, and
+/// `an_id_agrees_with_the_timestamp_it_stores` pins that down - if they ever
+/// drifted, the strip would list captures in the wrong order and nothing would
+/// report it.
+///
+/// Parsed into numbers rather than compared as text. A lexicographic sort is
+/// only right while `millis` keeps the same digit count, and it would place
+/// `cap-<t>-1` *before* `cap-<t>` because `-` sorts below `.`. The parse costs
+/// nothing beside the file read it saves.
+fn id_sort_key(id: &str) -> Option<(u64, u32)> {
+    let rest = id.strip_prefix("cap-")?;
+    match rest.split_once('-') {
+        Some((millis, sequence)) => Some((millis.parse().ok()?, sequence.parse().ok()?)),
+        None => Some((rest.parse().ok()?, 0)),
     }
+}
 
-    let mut items: Vec<CaptureMeta> = fs::read_dir(dir)?
+/// The stored timestamp, for a capture whose name does not carry one.
+fn stored_created_at(path: &Path) -> Option<u64> {
+    let bytes = fs::read(path).ok()?;
+    let stored: StoredMeta = serde_json::from_slice(&bytes).ok()?;
+    Some(stored.meta.created_at)
+}
+
+/// Every capture in the directory, newest first, named but not yet read.
+///
+/// Falling back to reading the timestamp covers a file this app did not name -
+/// copied in by hand, or left behind by some future id scheme. Listing such a
+/// capture in the wrong place would be bad; dropping it, which is what skipping
+/// unparsed names would do, would hide it from its own gallery. There should
+/// normally be none of these, so the read never shows up as a cost.
+fn scan(dir: &Path) -> Result<Vec<(String, (u64, u32))>> {
+    let mut found: Vec<(String, (u64, u32))> = fs::read_dir(dir)?
         .filter_map(|entry| {
             let path = entry.ok()?.path();
             if path.extension()?.to_str()? != "json" {
                 return None;
             }
-            let bytes = fs::read(&path).ok()?;
-            let item: StoredMeta = serde_json::from_slice(&bytes).ok()?;
-            Some(item.meta)
+            let id = path.file_stem()?.to_str()?.to_owned();
+            let key = match id_sort_key(&id) {
+                Some(key) => key,
+                None => (stored_created_at(&path)?, 0),
+            };
+            Some((id, key))
         })
         .collect();
 
-    items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    Ok(items)
+    found.sort_by(|a, b| b.1.cmp(&a.1));
+    Ok(found)
+}
+
+/// The newest `limit` captures, and how many exist in all.
+///
+/// Called on every refresh of the history strip, which follows every delete and
+/// every new capture, so its cost is paid constantly rather than once. Only the
+/// captures being returned are opened - the ordering comes from the names, see
+/// [`id_sort_key`] - so a gallery of thousands costs one directory scan plus
+/// `limit` reads rather than one read per capture.
+///
+/// `None` reads every one of them, for the callers that genuinely need the lot.
+pub fn list_items(dir: &Path, limit: Option<usize>) -> Result<GalleryPage> {
+    if !dir.exists() {
+        return Ok(GalleryPage {
+            items: Vec::new(),
+            total: 0,
+        });
+    }
+
+    let found = scan(dir)?;
+    let total = found.len();
+
+    let items = found
+        .into_iter()
+        .take(limit.unwrap_or(usize::MAX))
+        .filter_map(|(id, _)| {
+            let bytes = fs::read(json_path(dir, &id)).ok()?;
+            let stored: StoredMeta = serde_json::from_slice(&bytes).ok()?;
+            Some(stored.meta)
+        })
+        .collect();
+
+    Ok(GalleryPage { items, total })
+}
+
+/// The captures a cleanup cutoff selects: everything taken strictly before it.
+///
+/// Answered from the names, so it holds for a gallery of any size without
+/// opening one. `None` selects every capture.
+fn ids_before(dir: &Path, cutoff: Option<u64>) -> Result<Vec<String>> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    Ok(scan(dir)?
+        .into_iter()
+        .filter(|(_, (millis, _))| match cutoff {
+            Some(cutoff) => *millis < cutoff,
+            None => true,
+        })
+        .map(|(id, _)| id)
+        .collect())
+}
+
+/// How many captures a cleanup with this cutoff would remove.
+///
+/// The dialog used to work this out by filtering the list it had already been
+/// handed. That stops being possible the moment the listing becomes a window
+/// onto the newest few: "everything" would quietly mean "the sixty on screen",
+/// and the user would be told their history was cleared while most of it stayed.
+pub fn count_before(dir: &Path, cutoff: Option<u64>) -> Result<usize> {
+    Ok(ids_before(dir, cutoff)?.len())
+}
+
+/// Delete every capture taken before `cutoff`, or all of them for `None`.
+///
+/// Selecting here rather than in the caller is the same point as
+/// [`count_before`]. Removal still goes through [`delete_items`], so a cleanup
+/// of any size remains one directory scan and one trash operation - see
+/// `remove_files` for why that second one matters more than it looks.
+pub fn delete_before(dir: &Path, cutoff: Option<u64>) -> Result<usize> {
+    let doomed = ids_before(dir, cutoff)?;
+    if doomed.is_empty() {
+        return Ok(0);
+    }
+
+    let ids: Vec<&str> = doomed.iter().map(String::as_str).collect();
+    delete_items(dir, &ids)?;
+    Ok(doomed.len())
 }
 
 pub fn delete_item(dir: &Path, id: &str) -> Result<()> {
@@ -574,6 +700,200 @@ fn refused_by_the_trash(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A capture on disk with a chosen id and timestamp.
+    ///
+    /// Written through `write_item` rather than as hand-rolled JSON so the
+    /// fixture cannot drift from the shape the code actually reads.
+    fn write_fixture(dir: &Path, id: &str, created_at: u64) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(png_path(dir, id), b"png").unwrap();
+        fs::write(thumb_path(dir, id), b"jpg").unwrap();
+        write_item(
+            dir,
+            &GalleryItem {
+                meta: CaptureMeta {
+                    id: id.to_string(),
+                    created_at,
+                    width: 100,
+                    height: 50,
+                    scale_factor: 1.0,
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                },
+                annotations: serde_json::Value::Array(vec![]),
+            },
+        )
+        .unwrap();
+    }
+
+    /// The ids of a listing, in the order it returned them.
+    fn ids_of(page: &GalleryPage) -> Vec<&str> {
+        page.items.iter().map(|meta| meta.id.as_str()).collect()
+    }
+
+    /// The listing sorts on this without opening a file, so the cases a text
+    /// comparison would get wrong are the ones worth pinning.
+    #[test]
+    fn the_sort_key_is_read_out_of_the_capture_name() {
+        assert_eq!(id_sort_key("cap-1700000000000"), Some((1_700_000_000_000, 0)));
+        assert_eq!(
+            id_sort_key("cap-1700000000000-3"),
+            Some((1_700_000_000_000, 3))
+        );
+        assert_eq!(id_sort_key("not-a-capture"), None);
+        assert_eq!(id_sort_key("cap-"), None);
+
+        // Same millisecond, but the collision was written second, so it is the
+        // newer of the two. Comparing the names as text inverts this: '-' sorts
+        // below the '.' that ends the plain name.
+        assert!(id_sort_key("cap-1700000000000-1") > id_sort_key("cap-1700000000000"));
+
+        // A later millisecond beats any collision within an earlier one.
+        assert!(id_sort_key("cap-1700000000001") > id_sort_key("cap-1700000000000-9"));
+
+        // And across a change in digit count, where a text compare is simply
+        // wrong: "1..." sorts below "9...".
+        assert!(id_sort_key("cap-10000000000000") > id_sort_key("cap-9999999999999"));
+    }
+
+    #[test]
+    fn listing_returns_the_newest_first_and_counts_the_whole_gallery() {
+        let dir = std::env::temp_dir().join(format!("capture-page-{}", now_millis()));
+
+        const FIRST: u64 = 1_700_000_000_000;
+        for n in 0..5u64 {
+            write_fixture(&dir, &format!("cap-{}", FIRST + n), FIRST + n);
+        }
+
+        let page = list_items(&dir, Some(2)).unwrap();
+        assert_eq!(
+            page.total, 5,
+            "the count is of the gallery, not of the window returned"
+        );
+        assert_eq!(ids_of(&page), ["cap-1700000000004", "cap-1700000000003"]);
+
+        // A window larger than the gallery is not an error, it is just the lot.
+        assert_eq!(list_items(&dir, Some(500)).unwrap().items.len(), 5);
+
+        let all = list_items(&dir, None).unwrap();
+        assert_eq!(all.items.len(), 5);
+        assert_eq!(all.items[0].id, "cap-1700000000004");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The order comes from the file name, so a capture named outside the
+    /// scheme still has to land in the right place - and above all still has to
+    /// appear. Dropping it would hide a capture from its own gallery.
+    #[test]
+    fn a_capture_named_outside_the_scheme_is_still_listed_in_order() {
+        let dir = std::env::temp_dir().join(format!("capture-foreign-{}", now_millis()));
+
+        write_fixture(&dir, "cap-1700000000000", 1_700_000_000_000);
+        write_fixture(&dir, "imported", 1_700_000_000_500);
+        write_fixture(&dir, "cap-1700000001000", 1_700_000_001_000);
+
+        let page = list_items(&dir, None).unwrap();
+        assert_eq!(page.total, 3);
+        assert_eq!(
+            ids_of(&page),
+            ["cap-1700000001000", "imported", "cap-1700000000000"],
+            "the odd one out belongs where its stored timestamp puts it"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The listing takes its order from the file name, which is only correct
+    /// while a capture's id and the timestamp inside it agree. Nothing enforces
+    /// that but `save_capture` building both from one value; if that ever
+    /// changes, the strip lists captures in the wrong order and says nothing.
+    #[test]
+    fn an_id_agrees_with_the_timestamp_it_stores() {
+        let dir = std::env::temp_dir().join(format!("capture-idtime-{}", now_millis()));
+        let image = RgbaImage::new(4, 4);
+
+        // A tight loop, so some of these collide inside one millisecond and
+        // take the `-<n>` suffix - the case the agreement has to survive.
+        for _ in 0..20 {
+            let meta = save_capture(&dir, &image, 1.0, (0.0, 0.0)).unwrap();
+            let (millis, _) =
+                id_sort_key(&meta.id).expect("a saved capture's id must carry its timestamp");
+            assert_eq!(
+                millis, meta.created_at,
+                "id {} disagrees with the timestamp it stores",
+                meta.id
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cutoff_removes_only_what_was_taken_before_it() {
+        let dir = std::env::temp_dir().join(format!("capture-cutoff-{}", now_millis()));
+
+        let doomed = ["cap-1000", "cap-1500"];
+        let kept = ["cap-2000", "cap-2500"];
+        for id in doomed.iter().chain(kept.iter()) {
+            let created_at: u64 = id.strip_prefix("cap-").unwrap().parse().unwrap();
+            write_fixture(&dir, id, created_at);
+            write_piece(&dir, id, "piece", b"png").unwrap();
+        }
+
+        // Strictly before, so a capture taken exactly on the cutoff is kept -
+        // which is what the dialog's "captures taken on this day are kept" says.
+        assert_eq!(count_before(&dir, Some(2000)).unwrap(), 2);
+        assert_eq!(delete_before(&dir, Some(2000)).unwrap(), 2);
+
+        for id in doomed {
+            assert!(!png_path(&dir, id).exists(), "{id} should be gone");
+            assert!(!json_path(&dir, id).exists(), "metadata for {id} should be gone");
+            assert!(
+                read_piece(&dir, id, "piece").is_err(),
+                "the pieces of {id} go with it"
+            );
+        }
+        for id in kept {
+            assert!(png_path(&dir, id).exists(), "{id} is not older than the cutoff");
+            assert_eq!(read_piece(&dir, id, "piece").unwrap(), b"png");
+        }
+        assert_eq!(list_items(&dir, None).unwrap().total, 2);
+
+        // Nothing left older than the cutoff, so a second run is a no-op rather
+        // than an error.
+        assert_eq!(delete_before(&dir, Some(2000)).unwrap(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// "Everything" has to mean the whole gallery, not the part of it the strip
+    /// happens to be showing. This is the failure the cutoff commands exist to
+    /// prevent: the dialog used to filter the list it had been sent, so once
+    /// that list became a window, clearing the history would have quietly left
+    /// most of it behind.
+    #[test]
+    fn clearing_the_gallery_takes_more_than_one_window_of_it() {
+        let dir = std::env::temp_dir().join(format!("capture-clear-{}", now_millis()));
+
+        const FIRST: u64 = 1_700_000_000_000;
+        const CAPTURES: u64 = 150;
+        for n in 0..CAPTURES {
+            write_fixture(&dir, &format!("cap-{}", FIRST + n), FIRST + n);
+        }
+
+        // Far more than a screenful, which is the whole point.
+        assert_eq!(list_items(&dir, Some(60)).unwrap().items.len(), 60);
+        assert_eq!(count_before(&dir, None).unwrap(), CAPTURES as usize);
+        assert_eq!(delete_before(&dir, None).unwrap(), CAPTURES as usize);
+
+        let left = list_items(&dir, None).unwrap();
+        assert_eq!(left.total, 0, "every capture should have gone");
+        assert!(left.items.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// Proves the trash integration works on this machine.
     ///
@@ -678,7 +998,7 @@ mod tests {
         let unique: HashSet<&str> = metas.iter().map(|meta| meta.id.as_str()).collect();
         assert_eq!(unique.len(), metas.len(), "every capture needs its own id");
         assert_eq!(
-            list_items(&dir).unwrap().len(),
+            list_items(&dir, None).unwrap().items.len(),
             metas.len(),
             "every capture should still be in the gallery, not overwritten"
         );
@@ -849,10 +1169,10 @@ mod tests {
         let loaded = load_item(&dir, &meta.id).unwrap();
         assert_eq!(loaded.annotations, annotations);
         assert_eq!(loaded.meta.scale_factor, 2.0);
-        assert_eq!(list_items(&dir).unwrap().len(), 1);
+        assert_eq!(list_items(&dir, None).unwrap().items.len(), 1);
 
         delete_item(&dir, &meta.id).unwrap();
-        assert!(list_items(&dir).unwrap().is_empty());
+        assert!(list_items(&dir, None).unwrap().items.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -860,18 +1180,26 @@ mod tests {
     /// What listing and pruning cost as the gallery grows.
     ///
     /// Both run far more often than their cost suggests - `list_items` on every
-    /// refresh, which now follows every delete and every new capture, and
+    /// refresh, which follows every delete and every new capture, and
     /// `prune_pieces` on every autosave, i.e. every 600ms while anything is
-    /// being drawn. Ignored, because it writes a few hundred files and times
-    /// them; run it with
+    /// being drawn.
+    ///
+    /// Measured at two sizes rather than one, because the claim being made is
+    /// about the *shape* of the curve and not about a single number: reading
+    /// all of a gallery is linear in it, while reading a window is not. One
+    /// size cannot tell those apart.
+    ///
+    /// Note what the window does and does not buy. It is not flat - the
+    /// directory still has to be scanned and sorted, so ten times the captures
+    /// measured about three times the cost - but it drops the per-capture open
+    /// and parse, which is the part that dominates. See SPEC.md for the numbers.
+    ///
+    /// Ignored, because it writes thousands of files and times them; run it with
     /// `cargo test --release -- --ignored gallery_cost --nocapture`.
     #[test]
     #[ignore]
     fn gallery_cost_at_scale() {
         use std::time::Instant;
-
-        let dir = std::env::temp_dir().join(format!("capture-scale-{}", now_millis()));
-        fs::create_dir_all(&dir).unwrap();
 
         // An annotated capture, not an empty one: the annotations are the bulk
         // of the JSON, and the point at issue is what listing does with them.
@@ -890,53 +1218,82 @@ mod tests {
             })
             .collect();
 
-        const CAPTURES: usize = 300;
-        for i in 0..CAPTURES {
-            let id = format!("scale-{i}");
-            fs::write(png_path(&dir, &id), b"png").unwrap();
-            fs::write(thumb_path(&dir, &id), b"jpg").unwrap();
-            let item = serde_json::json!({
-                "meta": {
-                    "id": id,
-                    "createdAt": 1_700_000_000_000u64 + i as u64,
-                    "width": 2880,
-                    "height": 1800,
-                    "scaleFactor": 2.0,
-                    "originX": 0.0,
-                    "originY": 0.0,
-                },
-                "annotations": annotations,
-            });
-            fs::write(json_path(&dir, &id), serde_json::to_vec(&item).unwrap()).unwrap();
+        const FIRST: u64 = 1_700_000_000_000;
+        const WINDOW: usize = 60;
+
+        for captures in [300usize, 3000] {
+            let dir = std::env::temp_dir()
+                .join(format!("capture-scale-{captures}-{}", now_millis()));
+            fs::create_dir_all(&dir).unwrap();
+
+            // Ids in the real scheme, because the listing's whole point is that
+            // it takes its order from them. Fixtures named anything else fall
+            // back to reading every file, and the benchmark would then be
+            // measuring the very path this exists to avoid.
+            for i in 0..captures {
+                let id = format!("cap-{}", FIRST + i as u64);
+                fs::write(png_path(&dir, &id), b"png").unwrap();
+                fs::write(thumb_path(&dir, &id), b"jpg").unwrap();
+                let item = serde_json::json!({
+                    "meta": {
+                        "id": id,
+                        "createdAt": FIRST + i as u64,
+                        "width": 2880,
+                        "height": 1800,
+                        "scaleFactor": 2.0,
+                        "originX": 0.0,
+                        "originY": 0.0,
+                    },
+                    "annotations": annotations,
+                });
+                fs::write(json_path(&dir, &id), serde_json::to_vec(&item).unwrap()).unwrap();
+            }
+            let newest = format!("cap-{}", FIRST + captures as u64 - 1);
+
+            // What the strip actually asks for: one directory scan plus WINDOW
+            // reads, whatever `total` turns out to be.
+            let started = Instant::now();
+            let page = list_items(&dir, Some(WINDOW)).unwrap();
+            let windowed = started.elapsed();
+            assert_eq!(page.items.len(), WINDOW);
+            assert_eq!(page.total, captures);
+
+            // The old behaviour, kept as the comparison: reading every capture
+            // in order to show the first screenful of them.
+            let started = Instant::now();
+            let all = list_items(&dir, None).unwrap();
+            let listing = started.elapsed();
+            assert_eq!(all.items.len(), captures);
+
+            // Choosing a cleanup, which opens nothing at all.
+            let started = Instant::now();
+            let doomed = count_before(&dir, Some(FIRST + 200)).unwrap();
+            let counting = started.elapsed();
+            assert_eq!(doomed, 200.min(captures));
+
+            let started = Instant::now();
+            for _ in 0..10 {
+                prune_pieces(&dir, &newest, &[]).unwrap();
+            }
+            let pruning = started.elapsed() / 10;
+
+            // What one autosave costs in full: the write plus the prune that
+            // follows it, which together are what sits on the main thread every
+            // 600ms while anything is being drawn.
+            let payload = serde_json::Value::Array(annotations.clone());
+            let started = Instant::now();
+            for _ in 0..10 {
+                save_annotations(&dir, &newest, payload.clone()).unwrap();
+                prune_pieces(&dir, &newest, &[]).unwrap();
+            }
+            let autosave = started.elapsed() / 10;
+
+            println!(
+                "gallery of {captures}: newest {WINDOW} {windowed:?}, all {listing:?}, \
+                 count_before {counting:?}, prune_pieces {pruning:?}, autosave {autosave:?}"
+            );
+
+            let _ = fs::remove_dir_all(&dir);
         }
-
-        let started = Instant::now();
-        let listed = list_items(&dir).unwrap();
-        let listing = started.elapsed();
-        assert_eq!(listed.len(), CAPTURES);
-
-        let started = Instant::now();
-        for _ in 0..10 {
-            prune_pieces(&dir, "scale-0", &[]).unwrap();
-        }
-        let pruning = started.elapsed() / 10;
-
-        // What one autosave costs in full: the write plus the prune that
-        // follows it, which together are what sits on the main thread every
-        // 600ms while anything is being drawn.
-        let payload = serde_json::Value::Array(annotations.clone());
-        let started = Instant::now();
-        for _ in 0..10 {
-            save_annotations(&dir, "scale-0", payload.clone()).unwrap();
-            prune_pieces(&dir, "scale-0", &[]).unwrap();
-        }
-        let autosave = started.elapsed() / 10;
-
-        println!(
-            "gallery of {CAPTURES}: list_items {:?}, prune_pieces {:?}, whole autosave {:?}",
-            listing, pruning, autosave
-        );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

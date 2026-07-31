@@ -469,27 +469,62 @@ different pool threads could interleave their `fs::write`s and tear the file,
 where on the main thread they are strictly ordered - and the annotations are the
 one thing in this app that cannot be re-derived from anything else.
 
-Measured on a 300-capture gallery, each capture carrying 30 text annotations,
-release build (`cargo test --release -- --ignored gallery_cost --nocapture`):
+Measured on galleries of 300 and 3000 captures, each capture carrying 30 text
+annotations, release build
+(`cargo test --release -- --ignored gallery_cost --nocapture`):
 
-| | before | after |
+| | 300 captures | 3000 captures |
 |---|---|---|
-| `list_items` | 11.2ms | **4.8ms** |
-| `prune_pieces`, per autosave | 0.37ms | 0.37ms |
+| `list_items`, newest 60 | **1.5ms** | **4.8ms** |
+| `list_items`, all of them | 4.7ms | 48.7ms |
+| `count_before` | 0.39ms | 3.9ms |
+| `prune_pieces`, per autosave | 0.37ms | 3.6ms |
 
-The listing win is not the file I/O, it is the parse: `GalleryItem` holds
-`annotations` as a `serde_json::Value`, so listing built a whole Value tree for
-every capture's annotations and dropped it one line later. `StoredMeta` names
-only the field the listing wants and serde walks past the rest without
-allocating.
+An earlier round got the full listing from 11.2ms to 4.8ms at 300 captures, and
+that win was not the file I/O but the parse: `GalleryItem` holds `annotations`
+as a `serde_json::Value`, so listing built a whole Value tree for every capture
+and dropped it one line later. `StoredMeta` names only the field the listing
+wants and serde walks past the rest without allocating.
 
-`prune_pieces` was left alone on purpose. It scans the gallery directory on
-every autosave, which sounds alarming and measures at 0.37ms - a 0.06% duty
-cycle against the 600ms autosave. Caching the last live-piece set to skip the
-scan would add state to defend for no gain that anyone could perceive. Worth
-re-measuring on Windows, where a directory scan passes through the antivirus
-filter driver that shaped the delete design, but not worth pre-emptively
-optimising here.
+That is still linear in the gallery, though, and the strip only ever shows the
+newest screenful of it. Hence the window: reading 60 out of 3000 costs about
+what reading all 300 did. **The window is not free and not flat** - the
+directory scan and sort remain, so ten times the captures measured a little over
+three times the cost - but it drops the per-capture open and parse, which is the
+part that grows.
+
+`prune_pieces` runs on every autosave, i.e. every 600ms while anything is being
+drawn, and it scans the gallery directory to do it. At 300 captures that is
+0.37ms and was deliberately left alone: a 0.06% duty cycle is not worth the
+cached live-piece set it would take to avoid. At 3000 it is 3.6ms, still only
+0.6%, but it now costs more than the write it accompanies and it climbs with the
+gallery like everything else that scans the directory. It is the next thing to
+look at if the gallery keeps growing - and worth re-measuring on Windows, where
+a directory scan passes through the antivirus filter driver that shaped the
+delete design.
+
+## The gallery's order lives in the file name
+
+`unused_id` builds every capture id as `cap-<millis>`, adding `-<n>` only for a
+second capture inside the same millisecond. `list_items` sorts on that, parsed
+out of the name by `id_sort_key`, and only then opens the captures it is going
+to return. That is the whole reason a windowed listing does not cost what a full
+one does.
+
+**This makes the file name load-bearing.** `save_capture` writes the id and
+`meta.created_at` from one value so the two agree, and
+`an_id_agrees_with_the_timestamp_it_stores` pins it; if they ever drifted, the
+strip would list captures in the wrong order and nothing would report it. A
+capture named outside the scheme still appears - its timestamp is read from the
+file instead - because dropping it would hide a capture from its own gallery.
+
+The same fact is what lets a cleanup be chosen without reading the gallery, and
+that had to move into Rust for a reason that is not performance. The dialog used
+to filter the list it had already been handed. Once that list became a window
+onto the newest few, "delete everything" would have meant "delete the sixty on
+screen" - reporting success while most of the history stayed. `count_before` and
+`delete_before` take a cutoff and do their own selecting, so the answer does not
+depend on what the strip happens to be showing.
 
 ## A shape with fill, stroke and a shadow costs a whole buffer canvas
 

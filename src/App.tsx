@@ -1,4 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { writeImage } from "@tauri-apps/plugin-clipboard-manager";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -16,6 +17,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
  * hotkey parsed it first.
  */
 const Editor = lazy(() => import("./editor/Editor"));
+import AllCapturesPage from "./gallery/AllCapturesPage";
 import DeleteCapturesDialog from "./gallery/DeleteCapturesDialog";
 import GalleryStrip from "./gallery/GalleryStrip";
 import AboutDialog from "./about/AboutDialog";
@@ -24,11 +26,12 @@ import CaptureActions from "./CaptureActions";
 import {
   CAPTURE_CREATED,
   MENU_ABOUT,
+  CAPTURES_SWEPT,
   PERMISSION_DENIED,
   PERMISSION_DENIED_ERROR,
   captureMonitor,
+  deleteCapturesBefore,
   deleteGalleryItem,
-  deleteGalleryItems,
   listGallery,
   listMonitors,
   loadGalleryItem,
@@ -51,12 +54,25 @@ import SettingsDialog from "./settings/SettingsDialog";
 const OVERLAY_LABEL = "region-overlay";
 const SCROLL_OUTLINE_LABEL = "scroll-outline";
 
+/** How many decoded capture images to keep cached at once. */
+const IMAGE_CACHE_LIMIT = 8;
+
+/**
+ * How many captures the history strip asks for, and how many more each "Show
+ * more" adds.
+ *
+ * This is a fetch size, not a slice: the backend orders the gallery by file
+ * name and only opens the captures it is going to return, so a history of
+ * thousands costs a directory scan plus this many reads. See SPEC.md.
+ */
+const PAGE_SIZE = 60;
+
 /**
  * Objects copied with Copy / Cmd+C.
  *
- * Lives here rather than in the editor because the editor is remounted for every
- * capture - keeping it there meant copying something and then switching pictures
- * silently emptied the clipboard, which is exactly when you most want to paste.
+ * Lives here rather than in the editor, so it survives switching pictures or
+ * closing the editor entirely - copying something and then switching is
+ * exactly when you most want to still be able to paste it.
  */
 export interface ObjectClipboard {
   annotations: Annotation[];
@@ -71,11 +87,27 @@ interface OpenCapture {
 }
 
 function CaptureApp() {
+  /** The window of the history the strip is showing, newest first. */
   const [items, setItems] = useState<CaptureMeta[]>([]);
+  /** How many captures exist in all, which is more than `items` holds. */
+  const [total, setTotal] = useState(0);
+  /** How many the strip is currently asking for; "Show more" raises it. */
+  const [limit, setLimit] = useState(PAGE_SIZE);
+  /**
+   * Whether the last fetch came back short of what it asked for.
+   *
+   * The end of the history, in other words - and a more reliable signal than
+   * comparing against `total`, which counts capture files rather than captures
+   * that could actually be read. One unreadable file would otherwise leave a
+   * "Show more" on screen that could never bring anything back.
+   */
+  const [reachedEnd, setReachedEnd] = useState(false);
   const [open, setOpen] = useState<OpenCapture | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [cleanUpOpen, setCleanUpOpen] = useState(false);
+  /** Whether the all-captures grid is showing in place of the editor. */
+  const [viewAll, setViewAll] = useState(false);
   /**
    * Whether About is open, and whether Settings is waiting behind it.
    *
@@ -127,17 +159,64 @@ function CaptureApp() {
    */
   const deletingRef = useRef<Set<string>>(new Set());
 
+  /**
+   * Decoded images for recently opened captures, so switching back to one
+   * already looked at this session skips reading and decoding its PNG again -
+   * for a tall scrolling capture that file can be tens of megabytes, and
+   * paying for it again on every switch was the bulk of what made the gallery
+   * feel slow.
+   *
+   * Safe to keep around unconditionally: a capture's original PNG never
+   * changes after it is written (annotations and cut pieces live in separate
+   * files - see CLAUDE.md), so nothing here ever needs invalidating, only
+   * bounding. A `Map` preserves insertion order, and re-inserting on every hit
+   * moves an entry to the end, which is what makes the first key the oldest.
+   */
+  const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const cacheImage = useCallback((id: string, image: HTMLImageElement) => {
+    const cache = imageCacheRef.current;
+    cache.delete(id);
+    cache.set(id, image);
+    if (cache.size > IMAGE_CACHE_LIMIT) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+  }, []);
+
+  /**
+   * How many captures to ask for, read through a ref.
+   *
+   * `refresh` is on the capture-created listener and several callbacks, so
+   * keeping it referentially stable matters more than reading `limit` directly
+   * would gain - taking it as a dependency would re-subscribe that listener
+   * every time the window grew.
+   */
+  const limitRef = useRef(limit);
+  limitRef.current = limit;
+
   const refresh = useCallback(async () => {
-    const listed = await listGallery();
-    setItems(listed.filter((item) => !deletingRef.current.has(item.id)));
+    const page = await listGallery(limitRef.current);
+    setItems(page.items.filter((item) => !deletingRef.current.has(item.id)));
+    setTotal(page.total);
+    // Measured against what was asked for, not against what survived the
+    // filter above, or a delete in flight would read as the end of the history.
+    setReachedEnd(page.items.length < limitRef.current);
+  }, []);
+
+  const showMore = useCallback(() => {
+    setLimit((current) => current + PAGE_SIZE);
   }, []);
 
   const openCapture = useCallback(
     async (id: string) => {
       setPendingId(id);
       try {
-        const [item, blob] = await Promise.all([loadGalleryItem(id), readCaptureImage(id)]);
-        const image = await loadImageFromBlob(blob);
+        const cached = imageCacheRef.current.get(id);
+        const [item, image] = await Promise.all([
+          loadGalleryItem(id),
+          cached ?? readCaptureImage(id).then(loadImageFromBlob),
+        ]);
+        cacheImage(id, image);
         setOpen({ meta: item.meta, image, annotations: item.annotations ?? [] });
       } catch (error) {
         console.error("could not open capture", error);
@@ -146,12 +225,15 @@ function CaptureApp() {
         setPendingId(null);
       }
     },
-    [flash],
+    [flash, cacheImage],
   );
 
+  // On mount, and again whenever "Show more" widens the window - the extra
+  // captures come from the backend rather than from a longer slice of a list
+  // already in hand.
   useEffect(() => {
     void refresh();
-  }, [refresh]);
+  }, [refresh, limit]);
 
   /**
    * Put a capture's original PNG on the clipboard.
@@ -199,6 +281,24 @@ function CaptureApp() {
       void unlisten.then((off) => off());
     };
   }, []);
+
+  // Retention housekeeping says what it did. This is the only thing that
+  // removes the user's captures without being asked, so a library that had
+  // quietly shrunk would be indistinguishable from one that lost them to a bug.
+  useEffect(() => {
+    const unlisten = listen<number>(CAPTURES_SWEPT, (event) => {
+      const gone = event.payload;
+      flash(
+        gone === 1
+          ? "Removed 1 capture past the age limit"
+          : `Removed ${gone} captures past the age limit`,
+      );
+      void refresh();
+    });
+    return () => {
+      void unlisten.then((off) => off());
+    };
+  }, [flash, refresh]);
 
   useEffect(() => {
     const unlisten = listen(MENU_ABOUT, () => setAbout("standalone"));
@@ -256,6 +356,7 @@ function CaptureApp() {
     (ids: string[], remove: () => Promise<unknown>) => {
       const gone = new Set(ids);
       ids.forEach((id) => deletingRef.current.add(id));
+      ids.forEach((id) => imageCacheRef.current.delete(id));
       setItems((current) => current.filter((item) => !gone.has(item.id)));
       // Close the editor if the capture it was showing is now gone.
       setOpen((current) => (current && gone.has(current.meta.id) ? null : current));
@@ -333,10 +434,23 @@ function CaptureApp() {
   const openIdRef = useRef<string | null>(null);
   openIdRef.current = open?.meta.id ?? null;
 
+  /** Read the same way, and for the same reason, as `openIdRef` above. */
+  const viewAllRef = useRef(viewAll);
+  viewAllRef.current = viewAll;
+
   // Stable identities keep the memoised history strip from re-rendering while
   // you annotate.
   const handleOpen = useCallback(
     (id: string) => {
+      // While the all-captures page is up it covers the editor, so a click in
+      // the strip means "show me this one" and has to leave that page. It must
+      // not fall through to the toggle below either: closing the editor from
+      // here would dismiss the page to reveal nothing behind it.
+      if (viewAllRef.current) {
+        setViewAll(false);
+        if (openIdRef.current !== id) void openCapture(id);
+        return;
+      }
       // Clicking the capture that is already open closes it. Unmounting the
       // editor is also what flushes any annotation edits still in its autosave
       // debounce, so nothing is lost on the way out.
@@ -380,14 +494,25 @@ function CaptureApp() {
     [flash],
   );
 
-  // Resolves as soon as the captures are off screen, so the clean-up dialog
-  // closes on the click rather than after a few hundred files have been moved.
-  const deleteMany = useCallback(
-    async (ids: string[]) => {
-      removeCaptures(ids, () => deleteGalleryItems(ids));
-      flash(ids.length > 1 ? `Deleted ${ids.length} captures` : "Deleted 1 capture");
+  /**
+   * Delete everything taken before a cutoff, `null` meaning the whole history.
+   *
+   * Rust decides what that covers, because the frontend only holds the window
+   * the strip is showing - filtering that would make "everything" quietly mean
+   * "the sixty on screen". The ids passed to `removeCaptures` are therefore
+   * just the visible part of what is going: enough to take them off screen at
+   * once and to keep a racing refresh from putting them back, while the
+   * reconciling refresh afterwards accounts for the rest.
+   */
+  const deleteBefore = useCallback(
+    async (cutoff: number | null, expected: number) => {
+      const doomed = items
+        .filter((item) => cutoff === null || item.createdAt < cutoff)
+        .map((item) => item.id);
+      removeCaptures(doomed, () => deleteCapturesBefore(cutoff));
+      flash(expected === 1 ? "Deleted 1 capture" : `Deleted ${expected} captures`);
     },
-    [removeCaptures, flash],
+    [items, removeCaptures, flash],
   );
 
   const captureActions = (
@@ -405,15 +530,26 @@ function CaptureApp() {
       <div className="app-body">
         <GalleryStrip
           items={items}
+          total={total}
+          canShowMore={!reachedEnd && items.length < total}
+          onShowMore={showMore}
           activeId={pendingId ?? open?.meta.id ?? null}
           onOpen={handleOpen}
           onDelete={handleDelete}
           onCleanUp={handleCleanUp}
+          onViewAll={() => setViewAll(true)}
           onCopyImage={handleCopyImage}
           onRevealInFolder={handleReveal}
         />
 
-        {open ? (
+        {viewAll ? (
+          <AllCapturesPage
+            total={total}
+            onOpen={handleOpen}
+            onDelete={handleDelete}
+            onClose={() => setViewAll(false)}
+          />
+        ) : open ? (
           <Suspense
             fallback={
               /* The same shell the editor renders, so opening a capture does not
@@ -428,7 +564,6 @@ function CaptureApp() {
             }
           >
           <Editor
-            key={open.meta.id}
             meta={open.meta}
             image={open.image}
             initialAnnotations={open.annotations}
@@ -488,8 +623,8 @@ function CaptureApp() {
 
       {cleanUpOpen && (
         <DeleteCapturesDialog
-          items={items}
-          onDelete={deleteMany}
+          total={total}
+          onDelete={deleteBefore}
           onClose={() => setCleanUpOpen(false)}
         />
       )}
@@ -552,11 +687,18 @@ export default function App() {
     // the single-letter tool keys - silently does nothing until the user clicks
     // inside first. The region overlay learned the same lesson (see
     // `show_overlay`), and creating the main window hidden put it on that path.
+    //
+    // Both `setFocus` calls matter, and one is not the other repeated. The
+    // `Window` one raises and activates the OS frame; on Windows that alone
+    // leaves the WebView2 control itself unfocused, so keydown still never
+    // arrives. The `Webview` one moves focus into the control.
     const reveal = () => {
       const window = getCurrentWindow();
+      const webview = getCurrentWebview();
       void window
         .show()
         .then(() => window.setFocus())
+        .then(() => webview.setFocus())
         .catch((error) => console.error("could not show the main window", error));
     };
 

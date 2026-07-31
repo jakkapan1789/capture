@@ -14,6 +14,12 @@ export interface CaptureMeta {
   originY: number;
 }
 
+/** A window onto the gallery, and how many captures exist in all. */
+export interface GalleryPage {
+  items: CaptureMeta[];
+  total: number;
+}
+
 export interface GalleryItem {
   meta: CaptureMeta;
   annotations: Annotation[];
@@ -44,19 +50,29 @@ export interface SettingsView {
   defaultHotkey: string;
   /** Copy every new capture to the clipboard the moment it is taken. */
   autoCopyToClipboard: boolean;
+  /** Days of history kept, or null when captures are kept forever. */
+  keepDays: number | null;
 }
 
 /**
  * A partial settings update. Omitted fields are left alone, so changing one
  * preference cannot clobber another.
+ *
+ * `keepDays` therefore means three different things: absent leaves retention
+ * as it is, `null` turns the sweep off, and a number sets the window. The
+ * backend goes to some trouble to keep the first two apart - see
+ * `PreferencesPatch` in settings.rs.
  */
 export interface PreferencesPatch {
   autoCopyToClipboard?: boolean;
+  keepDays?: number | null;
 }
 
 export const CAPTURE_CREATED = "capture://created";
 /** Raised when macOS refuses screen capture. */
 export const PERMISSION_DENIED = "capture://permission-denied";
+/** Raised once at startup when the retention sweep removed captures. */
+export const CAPTURES_SWEPT = "capture://swept";
 /** Error string the capture commands return in that case. */
 export const PERMISSION_DENIED_ERROR = "screen-recording-permission-denied";
 
@@ -145,7 +161,28 @@ export const addScrollFrame = () => invoke<ScrollProgress>("add_scroll_frame");
 export const finishScrollCapture = () => invoke<CaptureMeta>("finish_scroll_capture");
 export const cancelScrollCapture = () => invoke<void>("cancel_scroll_capture");
 
-export const listGallery = () => invoke<CaptureMeta[]>("list_gallery");
+/**
+ * The newest `limit` captures, plus how many there are in all.
+ *
+ * Without a limit this reads every capture, which is what the strip still does.
+ * Passing one is what stops a gallery of thousands being opened and parsed in
+ * full to show the first screenful of it.
+ */
+export const listGallery = (limit?: number) =>
+  invoke<GalleryPage>("list_gallery", { limit });
+
+/** How many captures a cleanup with this cutoff would remove. */
+export const countCapturesBefore = (cutoff: number | null) =>
+  invoke<number>("count_captures_before", { cutoff });
+
+/**
+ * Delete every capture taken before `cutoff`; `null` clears the gallery.
+ *
+ * The selection happens in Rust because the frontend only holds the captures it
+ * was sent - filtering those would make "everything" mean "the ones on screen".
+ */
+export const deleteCapturesBefore = (cutoff: number | null) =>
+  invoke<number>("delete_captures_before", { cutoff });
 export const loadGalleryItem = (id: string) =>
   invoke<GalleryItem>("load_gallery_item", { id });
 export const deleteGalleryItem = (id: string) =>

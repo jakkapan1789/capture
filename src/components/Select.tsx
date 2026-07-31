@@ -25,6 +25,13 @@ interface Props<T extends string | number> {
   label: string;
   /** Extra class on the trigger, e.g. `size-select` for the numeric variant. */
   className?: string;
+  /**
+   * Refuse interaction, e.g. while the change it would make is still in flight.
+   *
+   * Only the trigger needs it: the popup can only be opened through the trigger,
+   * so a disabled one cannot be reached.
+   */
+  disabled?: boolean;
 }
 
 const ROW_HEIGHT = 32;
@@ -39,6 +46,7 @@ export default function Select<T extends string | number>({
   onChange,
   label,
   className,
+  disabled,
 }: Props<T>) {
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(0);
@@ -172,6 +180,7 @@ export default function Select<T extends string | number>({
         className={className ? `select-trigger ${className}` : "select-trigger"}
         onClick={() => setOpen((wasOpen) => !wasOpen)}
         onKeyDown={onKeyDown}
+        disabled={disabled}
         title={label}
         aria-label={label}
         aria-haspopup="listbox"

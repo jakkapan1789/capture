@@ -399,6 +399,37 @@ export default function Editor({
   }, [meta.id, initialAnnotations, load]);
 
   /**
+   * Everything below used to come back for free from remounting the editor on
+   * every capture switch, keyed on `meta.id`. That remount was also rebuilding
+   * the whole Konva stage on every switch, which is the expensive part - so
+   * the editor now stays mounted across a switch and this resets by hand what
+   * a fresh mount used to hand it: session UI state, not the annotations
+   * themselves (which `load`, above, already resets on its own).
+   */
+  useEffect(() => {
+    setTool("select");
+    setDraft(null);
+    setEditingId(null);
+    setZoom(1);
+    setStyle({
+      color: ACCENT,
+      highlightColor: HIGHLIGHT_COLOR,
+      fontSize: DEFAULT_FONT_SIZE,
+      textBackground: false,
+    });
+    setMenu(null);
+    setExternalImages(new Map());
+    setFound(null);
+    setCropBoxHovered(false);
+
+    const container = containerRef.current;
+    if (container) {
+      container.scrollLeft = 0;
+      container.scrollTop = 0;
+    }
+  }, [meta.id]);
+
+  /**
    * The zoom at which the capture matches the size it had on screen.
    *
    * A capture is stored in *physical* pixels, so on a 2x display it is twice the
@@ -527,10 +558,25 @@ export default function Editor({
     dirty,
   });
 
-  // The debounce timer is cleared on unmount, so an edit made in the last 600ms
-  // before switching captures would otherwise be dropped. Flush it instead.
+  /**
+   * The debounce timer above is only cleared, never flushed, when it is
+   * superseded - so an edit made in the last `AUTOSAVE_DELAY` milliseconds
+   * before switching captures would otherwise be silently dropped. This
+   * flushes it instead, on the same switch (or on closing the editor).
+   *
+   * `pending` is kept in step by its own effect rather than assigned inline
+   * during render. The editor now stays mounted across a switch, so there is
+   * a render with the *new* capture's `meta.id` but the *old* one's
+   * `annotations` - state has not caught up yet - and every cleanup in a
+   * commit runs before every effect body in it. Writing the ref from render
+   * would beat that ordering and leave the flush below reading the new id
+   * paired with the old annotations. An effect body, run only once the
+   * cleanup just below has already fired, cannot.
+   */
   const pending = useRef({ id: meta.id, annotations });
-  pending.current = { id: meta.id, annotations };
+  useEffect(() => {
+    pending.current = { id: meta.id, annotations };
+  });
 
   useEffect(() => {
     return () => {
@@ -540,7 +586,7 @@ export default function Editor({
         persistableAnnotations(pending.current.annotations),
       ).catch((error) => console.error("final save failed", error));
     };
-  }, [dirty]);
+  }, [meta.id, dirty]);
 
   // Keep the transformer bound to the selection. A single rectangular object gets
   // resize handles; a multi-selection only gets a bounding box, because scaling

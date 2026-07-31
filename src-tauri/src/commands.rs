@@ -8,18 +8,33 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{
-    AppHandle, Emitter, Manager, Runtime, State, WebviewUrl, WebviewWindowBuilder, Window,
+    AppHandle, Emitter, Manager, Runtime, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    Window,
 };
 
 use crate::capture::{permission, LogicalRegion, MonitorInfo, ScreenCapture};
 use crate::hotkey;
 use crate::ocr::{self, RecognizedLine, TextRecognizer};
 use crate::settings::{self, Settings};
-use crate::storage::{self, CaptureMeta, GalleryItem};
+use crate::storage::{self, CaptureMeta, GalleryItem, GalleryPage};
 
 /// Window label of the fullscreen region-selection overlay.
 pub const OVERLAY_LABEL: &str = "region-overlay";
 pub const MAIN_LABEL: &str = "main";
+
+/// Give a window's webview keyboard focus, not just the frame around it.
+///
+/// `WebviewWindow::set_focus` forwards to the *window* half of the pair -
+/// on Windows that raises and activates the frame (`SetForegroundWindow`)
+/// without moving keyboard focus into the WebView2 child control, so key
+/// events still never reach the page. The `Webview` half, reached through
+/// `AsRef`, has its own `set_focus` that focuses the control itself. Call
+/// both: the window needs raising, the webview needs the actual focus.
+pub fn focus_webview<R: Runtime>(window: &WebviewWindow<R>) {
+    let _ = window.set_focus();
+    let webview: &tauri::webview::Webview<R> = window.as_ref();
+    let _ = webview.set_focus();
+}
 /// Draws the outline around the area a scrolling capture is watching.
 ///
 /// A window of its own because one window cannot be both. It has to cover the
@@ -33,6 +48,12 @@ pub const SCROLL_OUTLINE_LABEL: &str = "scroll-outline";
 const CAPTURE_CREATED: &str = "capture://created";
 /// Emitted when macOS refuses screen capture, so the UI can offer a way out.
 const PERMISSION_DENIED: &str = "capture://permission-denied";
+/// Emitted after the retention sweep removed something, carrying how many.
+///
+/// The sweep is the one thing here that deletes the user's own work without
+/// being asked, so it reports itself: a library that had quietly shrunk would be
+/// indistinguishable from one that had lost captures to a bug.
+const CAPTURES_SWEPT: &str = "capture://swept";
 
 /// How long to wait after the window has *actually* been hidden.
 ///
@@ -100,6 +121,8 @@ pub struct SettingsView {
     pub hotkey_registered: bool,
     pub default_hotkey: String,
     pub auto_copy_to_clipboard: bool,
+    /// Days of history kept, or `None` when captures are kept forever.
+    pub keep_days: Option<u32>,
 }
 
 /// `anyhow` errors do not implement `Serialize`, and the frontend only ever shows
@@ -141,6 +164,16 @@ where
 /// from having lost every capture they ever took.
 const PREVIOUS_PRODUCT_NAMES: &[&str] = &["Capture"];
 
+/// Bundle identifiers this app has shipped under, newest first.
+///
+/// Needed for the same reason as [`PREVIOUS_PRODUCT_NAMES`], and easier to miss.
+/// `app_data_dir()` is named after the identifier in the *current* config, so
+/// changing the identifier does not merely stop finding the old folder - it
+/// silently starts looking for one that has never existed. A library still
+/// sitting under a previous identifier would become unreachable, which to the
+/// user is indistinguishable from every capture having been deleted.
+const PREVIOUS_IDENTIFIERS: &[&str] = &["com.jakkapanpakeerat.capture"];
+
 /// Where everything this app owns lives.
 ///
 /// Named after the product rather than the bundle identifier: Tauri's
@@ -164,16 +197,22 @@ fn storage_root<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     // have lost everything. Only ever when the new location is still absent, so
     // this can never overwrite anything.
     //
-    // Two kinds of old location are looked for: the identifier-named folder
-    // Tauri hands out by default, and the folder named after a product name this
-    // app used to have. The second is what a rename needs - without it, changing
-    // the product name silently points the app at an empty directory.
+    // Three kinds of old location are looked for: the identifier-named folder
+    // Tauri hands out by default, the folder named after a product name this app
+    // used to have, and the folder named after an identifier it used to have.
+    // The last two are what a rename needs - without them, changing the product
+    // name or the identifier silently points the app at an empty directory.
+    //
+    // Newest candidate first, because the loop stops at the first one it finds:
+    // the product-name folders came after the identifier-named ones, so a
+    // library in both places should be picked up from the more recent.
     if !root.exists() {
         let previous_locations = app
             .path()
             .app_data_dir()
             .into_iter()
-            .chain(PREVIOUS_PRODUCT_NAMES.iter().map(|name| data_dir.join(name)));
+            .chain(PREVIOUS_PRODUCT_NAMES.iter().map(|name| data_dir.join(name)))
+            .chain(PREVIOUS_IDENTIFIERS.iter().map(|id| data_dir.join(id)));
 
         for previous in previous_locations {
             if !previous.exists() || previous == root {
@@ -239,7 +278,7 @@ fn show_overlay<R: Runtime>(app: &AppHandle<R>, scrolling: bool) -> Result<(), S
 
     if let Some(existing) = app.get_webview_window(OVERLAY_LABEL) {
         existing.show().map_err(|e| e.to_string())?;
-        existing.set_focus().map_err(|e| e.to_string())?;
+        focus_webview(&existing);
         return Ok(());
     }
 
@@ -312,7 +351,7 @@ fn show_overlay<R: Runtime>(app: &AppHandle<R>, scrolling: bool) -> Result<(), S
     // window was hidden moments before - all of which can leave the overlay
     // without focus. Without it the webview never sees the Escape keydown, so the
     // overlay cannot be cancelled without clicking it first.
-    let _ = window.set_focus();
+    focus_webview(&window);
 
     Ok(())
 }
@@ -499,7 +538,7 @@ fn surface_main_window<R: Runtime>(app: &AppHandle<R>) {
     };
     let _ = main.unminimize();
     let _ = main.show();
-    let _ = main.set_focus();
+    focus_webview(&main);
 }
 
 /* ---------- scrolling capture ---------- */
@@ -960,11 +999,45 @@ pub fn save_annotations<R: Runtime>(
     to_string_err(storage::prune_pieces(&dir, &id, &pieces))
 }
 
+/// The newest `limit` captures, or every one of them when it is absent.
 #[tauri::command]
-pub async fn list_gallery<R: Runtime>(app: AppHandle<R>) -> Result<Vec<CaptureMeta>, String> {
+pub async fn list_gallery<R: Runtime>(
+    app: AppHandle<R>,
+    limit: Option<usize>,
+) -> Result<GalleryPage, String> {
     off_thread(move || {
         let dir = gallery_dir(&app)?;
-        to_string_err(storage::list_items(&dir))
+        to_string_err(storage::list_items(&dir, limit))
+    })
+    .await
+}
+
+/// How many captures a cleanup with this cutoff would remove.
+///
+/// The count belongs here rather than in the dialog because the dialog only has
+/// the captures it was sent, and that is the newest few - see
+/// `storage::count_before`.
+#[tauri::command]
+pub async fn count_captures_before<R: Runtime>(
+    app: AppHandle<R>,
+    cutoff: Option<u64>,
+) -> Result<usize, String> {
+    off_thread(move || {
+        let dir = gallery_dir(&app)?;
+        to_string_err(storage::count_before(&dir, cutoff))
+    })
+    .await
+}
+
+/// Delete every capture taken before `cutoff`; `None` clears the gallery.
+#[tauri::command]
+pub async fn delete_captures_before<R: Runtime>(
+    app: AppHandle<R>,
+    cutoff: Option<u64>,
+) -> Result<usize, String> {
+    off_thread(move || {
+        let dir = gallery_dir(&app)?;
+        to_string_err(storage::delete_before(&dir, cutoff))
     })
     .await
 }
@@ -1174,6 +1247,43 @@ fn view<R: Runtime>(app: &AppHandle<R>, settings: &Settings) -> SettingsView {
         capture_region_hotkey: settings.capture_region_hotkey.clone(),
         default_hotkey: settings::DEFAULT_HOTKEY.to_string(),
         auto_copy_to_clipboard: settings.auto_copy_to_clipboard,
+        keep_days: settings.keep_days,
+    }
+}
+
+/// Delete captures older than the retention window, once, at startup.
+///
+/// Startup rather than on a timer: a sweep that fired while the app was open
+/// could delete the capture being edited out from under the editor, and nothing
+/// in the gallery is urgent enough to be worth that. Once per launch is also
+/// when the user is most likely to connect the notice to what they did.
+///
+/// Failure is deliberately quiet in the log and invisible in the UI. Not sweeping
+/// costs disk space; interrupting a launch with a message about housekeeping the
+/// user never asked for is worse.
+pub fn sweep_expired<R: Runtime>(app: &AppHandle<R>) {
+    let Ok(dir) = gallery_dir(app) else {
+        return;
+    };
+
+    let cutoff = {
+        let state = app.state::<AppState>();
+        let Ok(settings) = state.settings.lock() else {
+            return;
+        };
+        settings.sweep_cutoff(storage::now_millis())
+    };
+
+    let Some(cutoff) = cutoff else {
+        return;
+    };
+
+    match storage::delete_before(&dir, Some(cutoff)) {
+        Ok(0) => {}
+        Ok(removed) => {
+            let _ = app.emit_to(MAIN_LABEL, CAPTURES_SWEPT, removed);
+        }
+        Err(error) => eprintln!("could not sweep old captures: {error}"),
     }
 }
 

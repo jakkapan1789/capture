@@ -193,6 +193,16 @@ export const FolderIcon = (props: { size?: number }) => (
   </Svg>
 );
 
+/** Four panes, for the view that shows every capture at once. */
+export const GridIcon = (props: { size?: number }) => (
+  <Svg {...props}>
+    <rect x="4" y="4" width="7" height="7" rx="1.2" />
+    <rect x="13" y="4" width="7" height="7" rx="1.2" />
+    <rect x="4" y="13" width="7" height="7" rx="1.2" />
+    <rect x="13" y="13" width="7" height="7" rx="1.2" />
+  </Svg>
+);
+
 export const TrashIcon = (props: { size?: number }) => (
   <Svg {...props}>
     <path d="M4 6.5 H20" />

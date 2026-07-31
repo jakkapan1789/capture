@@ -1,32 +1,36 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useState } from "react";
 
 import ContextMenu from "../components/ContextMenu";
-import { CopyIcon, CrossIcon, FolderIcon, ImageIcon, TrashIcon } from "../lib/icons";
+import { CopyIcon, CrossIcon, FolderIcon, GridIcon, ImageIcon, TrashIcon } from "../lib/icons";
 import type { CaptureMeta } from "../lib/ipc";
 import GalleryThumb from "./GalleryThumb";
+import { useLazyRows } from "./useLazyRows";
 
 /**
  * The history strip.
  *
- * Every capture is auto-saved, so this is the full history, and opening an entry
- * restores its annotations as editable objects rather than a flat picture.
+ * Every capture is auto-saved, so opening an entry restores its annotations as
+ * editable objects rather than a flat picture.
  *
- * Only `PAGE_SIZE` rows are rendered at a time, and the thumbnails inside them
- * load lazily (see `GalleryThumb`), so a long history costs neither a wall of DOM
- * nor a burst of file reads on startup.
+ * `items` is a *window* onto the history rather than all of it - the newest few,
+ * fetched as such - so this renders what it is given and asks for more rather
+ * than slicing a longer list. `total` is what the header counts. The thumbnails
+ * inside the rows load lazily on top of that (see `GalleryThumb`), so a long
+ * history costs neither a wall of DOM nor a burst of file reads on startup.
  */
-const PAGE_SIZE = 60;
-/** Rows within this many pixels of the scrollport start loading their image. */
-const PRELOAD_MARGIN = 300;
-/** Milliseconds between visibility recalculations while scrolling. */
-const SCROLL_THROTTLE = 80;
-
 interface Props {
+  /** The newest captures, already limited by the caller. */
   items: CaptureMeta[];
+  /** How many exist in all, which is what the header shows. */
+  total: number;
+  /** Whether asking for more would actually bring any back. */
+  canShowMore: boolean;
+  onShowMore: () => void;
   activeId: string | null;
   onOpen: (id: string) => void;
   onDelete: (id: string) => void;
   onCleanUp: () => void;
+  onViewAll: () => void;
   onCopyImage: (id: string) => void;
   onRevealInFolder: (id: string) => void;
 }
@@ -42,85 +46,21 @@ function formatTime(millis: number): string {
 
 function GalleryStrip({
   items,
+  total,
+  canShowMore,
+  onShowMore,
   activeId,
   onOpen,
   onDelete,
   onCleanUp,
+  onViewAll,
   onCopyImage,
   onRevealInFolder,
 }: Props) {
   const [menu, setMenu] = useState<{ x: number; y: number; id: string } | null>(null);
-  const [visible, setVisible] = useState(PAGE_SIZE);
+  const { scrollRef, armed } = useLazyRows(items);
 
-  /**
-   * Rows that have come near the viewport at least once.
-   *
-   * Sticky: a row that scrolls back out keeps its image rather than flickering
-   * it away and re-reading the file the moment you scroll back.
-   */
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const [armed, setArmed] = useState<Set<string>>(new Set());
-
-  const measure = useCallback(() => {
-    const scroller = scrollRef.current;
-    if (!scroller) return;
-
-    const top = scroller.scrollTop - PRELOAD_MARGIN;
-    const bottom = scroller.scrollTop + scroller.clientHeight + PRELOAD_MARGIN;
-
-    setArmed((current) => {
-      let next: Set<string> | null = null;
-      for (const row of scroller.querySelectorAll<HTMLElement>("[data-capture-id]")) {
-        const id = row.dataset.captureId;
-        if (!id || current.has(id)) continue;
-        if (row.offsetTop + row.offsetHeight >= top && row.offsetTop <= bottom) {
-          next ??= new Set(current);
-          next.add(id);
-        }
-      }
-      return next ?? current;
-    });
-  }, []);
-
-  // One listener for the whole strip, throttled on a timer rather than on
-  // `requestAnimationFrame`: a frame callback only runs when the page actually
-  // paints, and this must keep working regardless.
-  useEffect(() => {
-    const scroller = scrollRef.current;
-    if (!scroller) return;
-
-    let timer = 0;
-    const schedule = () => {
-      if (timer) return;
-      timer = window.setTimeout(() => {
-        timer = 0;
-        measure();
-      }, SCROLL_THROTTLE);
-    };
-
-    measure();
-    scroller.addEventListener("scroll", schedule, { passive: true });
-    window.addEventListener("resize", schedule);
-    return () => {
-      if (timer) clearTimeout(timer);
-      scroller.removeEventListener("scroll", schedule);
-      window.removeEventListener("resize", schedule);
-    };
-  }, [measure]);
-
-  // Newly rendered rows need measuring too, not just scrolling ones.
-  useEffect(() => {
-    measure();
-  }, [measure, items, visible]);
-
-  // Deleting a batch can strand the count above the list length; bring it back
-  // so "Show more" reappears correctly if the history grows again.
-  useEffect(() => {
-    setVisible((current) => Math.max(PAGE_SIZE, Math.min(current, items.length)));
-  }, [items.length]);
-
-  const shown = items.slice(0, visible);
-  const remaining = items.length - shown.length;
+  const remaining = total - items.length;
 
   return (
     <aside className="gallery">
@@ -128,9 +68,9 @@ function GalleryStrip({
       <div className="gallery-header">
         <h2 className="gallery-title">
           History
-          {items.length > 0 && <span className="gallery-count">{items.length}</span>}
+          {total > 0 && <span className="gallery-count">{total}</span>}
         </h2>
-        {items.length > 0 && (
+        {total > 0 && (
           <button
             type="button"
             className="icon-btn"
@@ -144,12 +84,12 @@ function GalleryStrip({
       </div>
 
       <div className="gallery-scroll" ref={scrollRef}>
-        {items.length === 0 ? (
+        {total === 0 ? (
           <p className="gallery-empty">Captures you take will collect here.</p>
         ) : (
           <>
             <ul className="gallery-list">
-              {shown.map((item) => (
+              {items.map((item) => (
                 <li key={item.id} data-capture-id={item.id}>
                   <button
                     type="button"
@@ -189,16 +129,23 @@ function GalleryStrip({
               ))}
             </ul>
 
-            {remaining > 0 && (
-              <button
-                type="button"
-                className="gallery-more"
-                onClick={() => setVisible((current) => current + PAGE_SIZE)}
-              >
-                Show {Math.min(remaining, PAGE_SIZE)} more
+            {canShowMore && (
+              <button type="button" className="gallery-more" onClick={onShowMore}>
+                Show more
                 <span>{remaining} older</span>
               </button>
             )}
+
+            {/* Not an icon in the header beside the trash: that header is 119px
+                of usable width and already holds a title and a count, and its
+                buttons are deliberately hidden until the panel is hovered and
+                turn red on it - styling meant for a rare destructive action.
+                Browsing is neither rare nor destructive, so it says what it is,
+                in a place with room to. */}
+            <button type="button" className="gallery-browse" onClick={onViewAll}>
+              <GridIcon size={14} />
+              Browse all
+            </button>
           </>
         )}
       </div>

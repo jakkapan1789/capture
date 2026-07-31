@@ -11,8 +11,24 @@ import {
   type SettingsView,
 } from "../lib/ipc";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import Select from "../components/Select";
 import Toggle from "../components/Toggle";
 import { FolderIcon, InfoIcon } from "../lib/icons";
+
+/**
+ * Retention windows offered, in days. `0` stands for "keep everything".
+ *
+ * A sentinel rather than `null` in the option value because the Select works in
+ * strings and a real `null` would have to survive a round trip through one; the
+ * conversion back happens in one place, on change.
+ */
+const KEEP_OPTIONS = [
+  { value: "30", label: "30 days" },
+  { value: "90", label: "90 days" },
+  { value: "180", label: "6 months" },
+  { value: "365", label: "1 year" },
+  { value: "0", label: "Keep everything" },
+];
 
 interface Props {
   onClose: () => void;
@@ -336,6 +352,29 @@ export default function SettingsDialog({ onClose, onShowAbout, onSettingsChange 
 
         <section className="setting-group">
           <h3 className="setting-group-title">Storage</h3>
+
+          <div className="setting">
+            <div className="setting-text">
+              <strong>Keep captures for</strong>
+              <span>
+                Older ones are moved to the {info?.os === "windows" ? "Recycle Bin" : "Trash"} when
+                the app starts, so they can still be recovered.
+              </span>
+            </div>
+
+            <Select
+              className="field-select"
+              value={String(settings?.keepDays ?? 0)}
+              options={KEEP_OPTIONS}
+              disabled={busy === "preference" || !settings}
+              onChange={(value) =>
+                // `0` is this control's way of saying "forever"; the backend
+                // wants a real null, and treats an absent field as "no change".
+                void setPreference({ keepDays: value === "0" ? null : Number(value) })
+              }
+              label="How long to keep captures"
+            />
+          </div>
 
           <div className="setting">
             <div className="setting-text">

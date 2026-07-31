@@ -32,6 +32,6 @@
     "vite": "^7.0.4"
   },
   "license": "MIT",
-  "author": "Jakkapan Pakeerat",
+  "author": "FITS",
   "description": "Internal screen capture and annotation tool for FITS."
 }

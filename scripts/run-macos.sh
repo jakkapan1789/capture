@@ -22,7 +22,7 @@
 #      certificate - an Apple Development one is fine, it need not be a Developer
 #      ID - gives instead
 #
-#          designated => identifier "com.jakkapanpakeerat.capture" and
+#          designated => identifier "com.fits.capture" and
 #                        anchor apple generic and certificate leaf[...] = ...
 #
 #      which has no cdhash in it and therefore survives rebuilds.

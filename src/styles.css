@@ -1294,6 +1294,30 @@ button {
   font-size: 11px;
 }
 
+/* Solid where "Show more" is dashed: that one extends the list you are already
+   looking at, this one leaves it for somewhere else. */
+.gallery-browse {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  margin-top: 8px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.gallery-browse:hover {
+  border-color: #4a515e;
+  color: var(--text);
+}
+
 /* Stacked, not side by side: at the strip's width the date and the dimensions
    no longer fit on one line, and flex wrapping broke them mid-value ("Jul 22,
    12:25" / "PM"). Two clean lines read better than one ragged one. */
@@ -1339,6 +1363,7 @@ button {
   line-height: 0;
 }
 
+.all-captures-grid li:hover .gallery-delete,
 .gallery-list li:hover .gallery-delete {
   opacity: 1;
 }
@@ -1692,4 +1717,161 @@ button {
 .permission-steps strong {
   color: var(--text);
   font-weight: 600;
+}
+
+/* ---------- All captures ----------
+
+   Takes the editor's place rather than floating over it: it is a destination
+   you navigate to, not a dialog you dismiss, and a modal over the canvas would
+   have made the picture behind it look like the thing being browsed. */
+.all-captures {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.all-captures-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.all-captures-header h2 {
+  margin: 0;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.all-captures-scroll {
+  /* Positioned, so rows' offsetTop is measured against the scrollport - the
+     same requirement `useLazyRows` has of the strip. */
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  /* No padding at the top, deliberately. A sticky `top: 0` resolves against the
+     scrollport's *content* box, so any top padding becomes a strip above the
+     stuck day header that the header cannot cover - and cards scroll straight
+     through it, which read as the header not sitting flush. Measured: 4px of
+     padding put exactly 4px of card between the header and the top edge. The
+     first group gets its breathing room from the header's own padding instead. */
+  padding: 0 18px 18px;
+  overscroll-behavior: contain;
+}
+
+.all-captures-day {
+  margin-top: 18px;
+}
+
+.all-captures-day-title {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: 0 0 10px;
+  padding: 8px 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  background: var(--bg);
+}
+
+.all-captures-day-title span {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  font-size: 10px;
+  letter-spacing: 0;
+}
+
+.all-captures-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  /* Fills the width at whatever the window allows, so the grid reflows instead
+     of leaving a ragged column count to guess at. */
+  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  gap: 12px;
+}
+
+.all-captures-grid li {
+  position: relative;
+}
+
+.capture-card {
+  display: block;
+  width: 100%;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: var(--panel-2);
+  cursor: pointer;
+  text-align: left;
+}
+
+.capture-card:hover {
+  border-color: var(--line);
+}
+
+/* Picked out by a single click, waiting for the second.
+
+   The only highlight this grid has, on purpose. It used to also mark the
+   capture open in the editor behind the page, which meant arriving here with
+   something already highlighted that you had not picked - and then a second,
+   differently coloured highlight once you did. One kind of highlight, and it
+   only ever means "this is the one you chose". */
+.capture-card.selected {
+  border-color: #4a515e;
+  background: #2f333a;
+}
+
+/* The thumb rules are shared with the strip and hard-code a 60px height for its
+   narrow column; the grid is wider, so it sets its own. */
+.capture-card-thumb .thumb,
+.capture-card-thumb img,
+.capture-card-thumb .thumb-placeholder {
+  height: 104px;
+}
+
+.capture-card-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 2px 1px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.capture-card-meta strong {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.all-captures-footer {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 18px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.all-captures-footer-spacer {
+  flex: 1;
 }

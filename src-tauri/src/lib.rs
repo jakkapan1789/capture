@@ -57,6 +57,18 @@ pub fn run() {
                 .lock()
                 .expect("settings mutex poisoned during setup") = stored;
 
+            // Retention housekeeping, off the main thread: it scans the gallery
+            // directory and may hand a batch of files to the Shell's trash, and
+            // neither belongs on the thread that is trying to draw the window.
+            // It runs after the settings are in place, because it reads them.
+            let sweep = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    commands::sweep_expired(&sweep);
+                })
+                .await;
+            });
+
             if let Some(window) = app.get_webview_window("main") {
                 // Title carries the version, built from the config rather than
                 // written into it: a literal in `tauri.conf.json` would be a
@@ -89,8 +101,10 @@ pub fn run() {
                     if !window.is_visible().unwrap_or(true) {
                         let _ = window.show();
                         // Showing is not activating on Windows, and an inactive
-                        // window's webview never sees a keystroke.
-                        let _ = window.set_focus();
+                        // window's webview never sees a keystroke - see
+                        // `commands::focus_webview` for why plain `set_focus`
+                        // is not enough by itself.
+                        commands::focus_webview(&window);
                     }
                 }
             });
@@ -119,6 +133,8 @@ pub fn run() {
             commands::load_gallery_item,
             commands::delete_gallery_item,
             commands::delete_gallery_items,
+            commands::count_captures_before,
+            commands::delete_captures_before,
             commands::capture_file_path,
             commands::screen_permission_granted,
             commands::text_recognition_available,

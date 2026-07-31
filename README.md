@@ -69,7 +69,7 @@ Grant the permission once after the first signed build. If an earlier unsigned
 build already left an entry, clear it first:
 
 ```sh
-tccutil reset ScreenCapture com.jakkapanpakeerat.capture
+tccutil reset ScreenCapture com.fits.capture
 ```
 
 Permission is granted per binary, so a debug build, a release build and the test
