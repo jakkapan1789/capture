@@ -632,6 +632,19 @@ button {
 
 .modal {
   width: min(460px, calc(100vw - 48px));
+  /* Bounded and scrollable, so a dialog can never grow taller than the window
+     it is shown in. It could before: nothing scrolled, so anything past the
+     bottom edge was simply cut off - including the footer, which left Done and
+     Cancel unreachable rather than merely out of sight. Settings measured 626px
+     against a 570px window floor, and Windows display scaling shortens the
+     viewport further, so this is not only about very small screens.
+
+     The whole dialog scrolls rather than a pinned header and footer around a
+     scrolling middle: that would need a wrapper element in every dialog, and
+     sticky offsets fighting this element's own padding. Reaching a button by
+     scrolling is a fair outcome; not reaching it at all is not. */
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
   padding: 18px;
   border-radius: 14px;
   background: var(--panel);

@@ -645,14 +645,34 @@ the picture is looked at rather than what the picture is, and every image viewer
 floats it for that reason - see the floating control in Editor. Keeping it out
 also keeps 140px out of a budget that had already been overspent twice.
 
-**Height** was never measured at all, and the 520px it sat at was too small:
-the Settings dialog is 538px tall and About with its licence list open is 532px,
-so both were clipped by the window they were shown in. Nothing scrolls there, so
-the buttons at the bottom were simply unreachable. `minHeight = 670` fits them
-with room to spare, and the default height moved with it.
+**Height** is set by the tallest dialog, for the same reason and with the same
+hazard. It was never measured at first, and the 520px it sat at clipped both
+Settings and About; the measurement that fixed it was then written here but not
+into `tauri.conf.json`, which stayed at 570 while this section said 670. A
+number recorded in one place and applied in another goes stale silently, which
+is what happened - and the Settings dialog then grew again, unmeasured, when
+retention was added.
 
-**Re-measure whenever the toolbar gains a control** — adding the ellipse tool
-alone moved it from 883 to 919.
+Measured in a headless browser at the window's own floor:
+
+| dialog | height |
+|---|---|
+| **Settings** | **626px** |
+| About, licence list open | 505px |
+| About, collapsed | 334px |
+
+`minHeight = 670`, and the default height with it. Settings breaks down as
+Shortcut 179px, Capture 87px, Storage 175px, plus header, footer and padding.
+
+The floor is no longer the only defence. `.modal` is now bounded at
+`calc(100vh - 48px)` and scrolls, so a dialog taller than its window degrades
+into scrolling instead of cutting off its own footer. That matters beyond small
+screens: Windows display scaling shrinks the logical viewport, so a 150% display
+can be shorter than the floor even on a large monitor.
+
+**Re-measure whenever the toolbar gains a control, or a dialog gains a row** —
+adding the ellipse tool alone moved the width from 883 to 919, and adding one
+retention row moved Settings from 538 to 626.
 
 ## Deleting a capture moves it to the trash
 
