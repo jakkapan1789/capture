@@ -22,6 +22,7 @@ import {
   Image as KonvaImage,
   Layer,
   Rect,
+  Shape,
   Stage,
   Transformer,
 } from "react-konva";
@@ -70,6 +71,7 @@ import {
   findCrop,
   HIGHLIGHT_COLOR,
   isSelectable,
+  isShapeTool,
   isUnmovedPiece,
   persistableAnnotations,
   rectsIntersect,
@@ -89,11 +91,25 @@ import BlurRegion from "./shapes/BlurRegion";
 import ImageObject from "./shapes/ImageObject";
 import TextShape from "./shapes/TextShape";
 import EllipseShape from "./shapes/EllipseShape";
+import PolygonShape from "./shapes/PolygonShape";
+import BubbleShape, { traceBubble } from "./shapes/BubbleShape";
 import StepBadge from "./shapes/StepBadge";
 import { useAnnotations } from "./useAnnotations";
 
 /** Shapes small enough to be an accidental click rather than a deliberate drag. */
 const MIN_DRAW = 6;
+
+/**
+ * Corner radius for the rounded-box tool, in image pixels.
+ *
+ * A share of the short side rather than a fixed number. Fixed, it would be
+ * indistinguishable from the plain box on a large capture and would swallow a
+ * small box into a lozenge - and being derived from the box, it needs no
+ * `unit` correction the way a constant would.
+ */
+function roundRectRadius({ width, height }: { width: number; height: number }): number {
+  return Math.min(width, height) * 0.28;
+}
 /** Annotations are written back to disk this long after the last edit. */
 const AUTOSAVE_DELAY = 600;
 /**
@@ -102,9 +118,19 @@ const AUTOSAVE_DELAY = 600;
  */
 const BACKGROUND_NAME = "capture-background";
 
+/**
+ * Single-key tool shortcuts.
+ *
+ * Only the shapes that had a key before the shape menu existed, plus L for the
+ * line - the rest of the shapes are reachable from the menu. Handing out five
+ * more letters would spend most of what is left of the alphabet on shapes that
+ * get picked once in a while, and every letter taken here is one that can never
+ * become a shortcut for something used far more.
+ */
 const SHORTCUTS: Record<string, Tool> = {
   v: "select",
   a: "arrow",
+  l: "line",
   r: "rect",
   h: "highlight",
   o: "ellipse",
@@ -130,8 +156,17 @@ const MAX_ZOOM = 8;
 /** One notch of the zoom buttons and the keyboard shortcuts. */
 const ZOOM_STEP = 1.25;
 
-/** Tools whose selection box the transformer can resize. */
-const RESIZABLE = new Set(["rect", "highlight", "ellipse", "blur", "image", "fill"]);
+/** Annotation types whose selection box the transformer can resize. */
+const RESIZABLE = new Set([
+  "rect",
+  "highlight",
+  "ellipse",
+  "polygon",
+  "bubble",
+  "blur",
+  "image",
+  "fill",
+]);
 
 interface Props {
   meta: CaptureMeta;
@@ -1285,7 +1320,10 @@ export default function Editor({
     }
 
     switch (currentTool) {
-      case "arrow": {
+      // A line is an arrow with the head turned off - same object, same
+      // endpoint handles. See `ArrowAnnotation.heads`.
+      case "arrow":
+      case "line": {
         if (Math.hypot(x - startX, y - startY) < MIN_DRAW) return;
         add({
           id: createId(),
@@ -1295,12 +1333,25 @@ export default function Editor({
           points: [0, 0, x - startX, y - startY],
           stroke: style.color,
           strokeWidth,
+          ...(currentTool === "line" ? { heads: "none" as const } : {}),
         });
         return;
       }
       case "rect": {
         if (bounds.width < MIN_DRAW || bounds.height < MIN_DRAW) return;
         add({ id: createId(), type: "rect", ...bounds, stroke: style.color, strokeWidth });
+        return;
+      }
+      case "roundRect": {
+        if (bounds.width < MIN_DRAW || bounds.height < MIN_DRAW) return;
+        add({
+          id: createId(),
+          type: "rect",
+          ...bounds,
+          stroke: style.color,
+          strokeWidth,
+          cornerRadius: roundRectRadius(bounds),
+        });
         return;
       }
       case "highlight": {
@@ -1311,6 +1362,24 @@ export default function Editor({
       case "ellipse": {
         if (bounds.width < MIN_DRAW || bounds.height < MIN_DRAW) return;
         add({ id: createId(), type: "ellipse", ...bounds, stroke: style.color, strokeWidth });
+        return;
+      }
+      case "star":
+      case "hexagon": {
+        if (bounds.width < MIN_DRAW || bounds.height < MIN_DRAW) return;
+        add({
+          id: createId(),
+          type: "polygon",
+          ...bounds,
+          shape: currentTool,
+          stroke: style.color,
+          strokeWidth,
+        });
+        return;
+      }
+      case "bubble": {
+        if (bounds.width < MIN_DRAW || bounds.height < MIN_DRAW) return;
+        add({ id: createId(), type: "bubble", ...bounds, stroke: style.color, strokeWidth });
         return;
       }
       case "blur": {
@@ -1777,8 +1846,11 @@ export default function Editor({
   // The fallback here is never actually shown - Toolbar only reads this while
   // a blur region is the single selection - but the prop still needs a number.
   const activeBlurLevel = single?.type === "blur" ? blurLevel(single.strength, unit) : 20;
+  // Every shape tool draws in a colour, so the picker follows the whole group
+  // rather than a list that has to be remembered every time a shape is added.
   const showColor =
-    ["text", "arrow", "rect", "highlight", "step"].includes(tool) ||
+    ["text", "arrow", "step"].includes(tool) ||
+    isShapeTool(tool) ||
     selected.some((annotation) => colorOf(annotation) !== null);
   const showFontSize = tool === "text" || selected.some((a) => a.type === "text");
 
@@ -1908,7 +1980,10 @@ export default function Editor({
                         height={annotation.height}
                         stroke={annotation.stroke}
                         strokeWidth={annotation.strokeWidth}
-                        cornerRadius={4 * unit}
+                        // The rounded-box tool stores its own radius; a plain
+                        // box has none and keeps the slight softening every box
+                        // drawn by this app has always had.
+                        cornerRadius={annotation.cornerRadius ?? 4 * unit}
                         draggable={draggableNow}
                         onDragEnd={(event) =>
                           update(annotation.id, { x: event.target.x(), y: event.target.y() })
@@ -1965,6 +2040,24 @@ export default function Editor({
                   case "ellipse":
                     return (
                       <EllipseShape
+                        key={annotation.id}
+                        annotation={annotation}
+                        draggable={draggableNow}
+                        onChange={(patch) => update(annotation.id, patch)}
+                      />
+                    );
+                  case "polygon":
+                    return (
+                      <PolygonShape
+                        key={annotation.id}
+                        annotation={annotation}
+                        draggable={draggableNow}
+                        onChange={(patch) => update(annotation.id, patch)}
+                      />
+                    );
+                  case "bubble":
+                    return (
+                      <BubbleShape
                         key={annotation.id}
                         annotation={annotation}
                         draggable={draggableNow}
@@ -2146,14 +2239,16 @@ export default function Editor({
               {/* The preview has to be the shape you are actually drawing. A
                   dashed bounding box for an arrow shows the wrong thing - you
                   cannot see which end the head lands on until you let go. */}
-              {draft?.tool === "arrow" && (
+              {(draft?.tool === "arrow" || draft?.tool === "line") && (
                 <Arrow
                   points={[draft.startX, draft.startY, draft.x, draft.y]}
                   stroke={ACCENT}
                   fill={ACCENT}
                   strokeWidth={strokeWidth}
-                  pointerLength={strokeWidth * 3}
-                  pointerWidth={strokeWidth * 3}
+                  // Zero-length pointer draws the shaft alone, which is what the
+                  // line tool is about to commit.
+                  pointerLength={draft.tool === "line" ? 0 : strokeWidth * 3}
+                  pointerWidth={draft.tool === "line" ? 0 : strokeWidth * 3}
                   lineCap="round"
                   lineJoin="round"
                   opacity={0.85}
@@ -2177,6 +2272,51 @@ export default function Editor({
                   y={draftBounds(draft).y + draftBounds(draft).height / 2}
                   radiusX={draftBounds(draft).width / 2}
                   radiusY={draftBounds(draft).height / 2}
+                  stroke={ACCENT}
+                  strokeWidth={strokeWidth / 2}
+                  dash={[6 * unit, 4 * unit]}
+                  listening={false}
+                />
+              )}
+
+              {/* Star, hexagon and bubble preview as themselves, for the reason
+                  above: a dashed box would not show which way up a star lands or
+                  which corner the bubble's tail comes out of. They share the
+                  outline code with the committed shapes, so the preview cannot
+                  drift from what the mouse-up actually draws. */}
+              {(draft?.tool === "star" || draft?.tool === "hexagon") && (
+                <PolygonShape
+                  annotation={{
+                    id: "draft",
+                    ...draftBounds(draft),
+                    type: "polygon",
+                    shape: draft.tool,
+                    stroke: ACCENT,
+                    strokeWidth: strokeWidth / 2,
+                  }}
+                  draggable={false}
+                  onChange={() => {}}
+                />
+              )}
+
+              {draft?.tool === "bubble" && (
+                <Shape
+                  {...draftBounds(draft)}
+                  stroke={ACCENT}
+                  strokeWidth={strokeWidth / 2}
+                  dash={[6 * unit, 4 * unit]}
+                  sceneFunc={(context, shape) => {
+                    traceBubble(context, shape.width(), shape.height());
+                    context.strokeShape(shape);
+                  }}
+                  listening={false}
+                />
+              )}
+
+              {draft?.tool === "roundRect" && (
+                <Rect
+                  {...draftBounds(draft)}
+                  cornerRadius={roundRectRadius(draftBounds(draft))}
                   stroke={ACCENT}
                   strokeWidth={strokeWidth / 2}
                   dash={[6 * unit, 4 * unit]}

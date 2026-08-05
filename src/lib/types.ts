@@ -16,14 +16,49 @@ export type Tool =
   | "ocr"
   | "scan"
   | "arrow"
+  | "line"
   | "rect"
+  | "roundRect"
   | "highlight"
   | "ellipse"
+  | "bubble"
+  | "star"
+  | "hexagon"
   | "text"
   | "step"
   | "blur"
   | "crop"
   | "cut";
+
+/**
+ * The tools that draw a shape, in the order the toolbar's shape menu shows them.
+ *
+ * They share a menu because they are one choice made twice - "draw something"
+ * and then "which something" - and because a flat row of every tool had grown
+ * past what the toolbar could hold. Arrow is deliberately *not* here: it is the
+ * most-used tool by a wide margin, and putting it behind a menu would cost a
+ * click on almost every capture.
+ *
+ * Kept beside the `Tool` union rather than in the toolbar, because `Editor` also
+ * needs to know which tools draw a shape - see the colour control and the
+ * remembered shape.
+ */
+export const SHAPE_TOOLS = [
+  "line",
+  "rect",
+  "roundRect",
+  "ellipse",
+  "bubble",
+  "highlight",
+  "star",
+  "hexagon",
+] as const satisfies readonly Tool[];
+
+export type ShapeTool = (typeof SHAPE_TOOLS)[number];
+
+export function isShapeTool(tool: Tool): tool is ShapeTool {
+  return (SHAPE_TOOLS as readonly Tool[]).includes(tool);
+}
 
 interface BaseAnnotation {
   id: string;
@@ -44,6 +79,19 @@ export interface ArrowAnnotation extends BaseAnnotation {
   points: [number, number, number, number];
   stroke: string;
   strokeWidth: number;
+  /**
+   * Whether the head is drawn. A plain line is the same object without one.
+   *
+   * Absent means `"end"`, so every arrow saved before the line tool existed
+   * still reopens as an arrow. That default is why this is optional rather than
+   * required - the alternative was rewriting old files on load, which the
+   * non-destructive model exists to avoid.
+   *
+   * A line reuses the arrow rather than being its own type because everything
+   * that makes an arrow work - the two endpoint handles, the hit area along the
+   * shaft, the drag behaviour - is exactly what a line needs too.
+   */
+  heads?: "end" | "none";
 }
 
 export interface RectAnnotation extends BaseAnnotation {
@@ -52,6 +100,11 @@ export interface RectAnnotation extends BaseAnnotation {
   height: number;
   stroke: string;
   strokeWidth: number;
+  /**
+   * Corner rounding in image pixels. Absent means the box tool's own slight
+   * rounding, which is what every box drawn before the rounded-box tool has.
+   */
+  cornerRadius?: number;
 }
 
 /**
@@ -79,6 +132,43 @@ export interface HighlightAnnotation extends BaseAnnotation {
  */
 export interface EllipseAnnotation extends BaseAnnotation {
   type: "ellipse";
+  width: number;
+  height: number;
+  stroke: string;
+  strokeWidth: number;
+}
+
+/**
+ * A star or a regular polygon, stored as a top-left box.
+ *
+ * One type rather than one per silhouette: both are the same object - an
+ * outline inscribed in a box - differing only in where the vertices fall, and
+ * `PolygonShape` is where that difference lives. Adding a pentagon later is a
+ * line in that file, not a new annotation type, a new case in every switch and
+ * a new thing for old files to not know about.
+ *
+ * Boxed like [`EllipseAnnotation`] so drag, marquee selection and the
+ * transformer treat it exactly as they treat every other box.
+ */
+export interface PolygonAnnotation extends BaseAnnotation {
+  type: "polygon";
+  width: number;
+  height: number;
+  shape: "star" | "hexagon";
+  stroke: string;
+  strokeWidth: number;
+}
+
+/**
+ * A speech bubble: a rounded box with a tail below its lower-left corner.
+ *
+ * The tail's size and position are derived from the box rather than stored, so
+ * this stays a plain box to everything that moves or resizes it. It carries no
+ * text of its own - the text tool already does that better than a second,
+ * lesser text implementation trapped inside a shape would.
+ */
+export interface BubbleAnnotation extends BaseAnnotation {
+  type: "bubble";
   width: number;
   height: number;
   stroke: string;
@@ -247,6 +337,8 @@ export type Annotation =
   | RectAnnotation
   | HighlightAnnotation
   | EllipseAnnotation
+  | PolygonAnnotation
+  | BubbleAnnotation
   | TextAnnotation
   | StepAnnotation
   | BlurAnnotation
@@ -314,6 +406,8 @@ function colorField(annotation: Annotation): "stroke" | "fill" | null {
     case "arrow":
     case "rect":
     case "ellipse":
+    case "polygon":
+    case "bubble":
       return "stroke";
     case "highlight":
     case "text":

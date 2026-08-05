@@ -260,6 +260,56 @@ deliberate work and is left alone.
 
 Both are one mutation, so undo brings the pair back together.
 
+## Eight shape tools, four annotation types
+
+The shape menu offers line, box, rounded box, ellipse, speech bubble, highlight,
+star and hexagon. Those are eight *tools* but only four new-or-changed
+*annotation types*, and the difference is deliberate. Every annotation type is a
+case in the render switch, a case in `finishDraft`, a preview, an entry in
+`colorField`, something the transformer has to know about, and — permanently —
+something old saved files do not contain. Two tools that differ only in a number
+should not each cost all of that.
+
+So:
+
+- **Line is an arrow with `heads: "none"`.** Same object, same two endpoint
+  handles, same hit area along the shaft. A line wants every one of those.
+- **Rounded box is a box with `cornerRadius`.** Absent means the slight
+  softening every box has always had, which is what makes old files reopen
+  unchanged.
+- **Star and hexagon are one `polygon` type** carrying which silhouette it is.
+  They are the same object — an outline inscribed in a box — differing only in
+  where the vertices fall. Adding a pentagon is a line in `PolygonShape`.
+- **Speech bubble is its own type**, because it is genuinely a different
+  outline, and its tail is derived from the box rather than stored so it stays a
+  plain box to drag, marquee and the transformer.
+
+Both new types are boxed like the ellipse — top-left `x`/`y` plus `width`/
+`height` — so selection, dragging, the marquee and the transformer need no cases
+of their own. That is the rule to keep: **a new shape earns its keep by being a
+box with different vertices, not by being a new coordinate model.**
+
+`PolygonShape` computes vertices against the box's own half-width and half-height
+rather than using Konva's `Star`/`RegularPolygon` with a scale. Those take a
+single radius, so a non-square box means a non-uniform `scaleX`/`scaleY` on the
+node — and the transformer folds scale back into the annotation on every resize,
+so a baked-in scale is one the next resize would silently multiply in.
+
+The toolbar button is a **menu button, not a split button**: pressing anywhere on
+it opens the menu. The icon still shows which shape is armed, so the control says
+what the tool is even though pressing it always asks which one.
+
+### The shape menu has to be a portal
+
+The popover is rendered into `document.body` and positioned from the button's
+measured rect, not nested under the button. `.toolbar` is `overflow-x: auto;
+overflow-y: hidden` on purpose — it scrolls sideways so that adding controls can
+never wrap it onto a second row and shunt the canvas down — and anything
+absolutely positioned inside it is clipped at its bottom edge. The first attempt
+nested it and the menu was sliced off two pixels below the toolbar. Because the
+toolbar scrolls, the position is re-measured on scroll and resize, and clamped so
+it cannot hang off either edge of the window.
+
 ## The highlighter tints, it does not cover
 
 The highlight tool is a filled box like the shapes, but drawn with a **multiply**

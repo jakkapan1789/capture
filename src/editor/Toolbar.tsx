@@ -1,14 +1,12 @@
-import type { ComponentType, ReactNode } from "react";
+import { Fragment, type ComponentType, type ReactNode } from "react";
 
 import Select from "../components/Select";
+import ShapeMenu from "./ShapeMenu";
 
 import {
   ArrowIcon,
   BlurIcon,
-  BoxIcon,
   CheckIcon,
-  HighlightIcon,
-  CircleIcon,
   CropToolIcon,
   CrossIcon,
   CutIcon,
@@ -27,6 +25,13 @@ import {
 } from "../lib/icons";
 import { BLUR_LEVEL_MAX, BLUR_LEVEL_MIN, FONT_SIZES, type Annotation, type Tool } from "../lib/types";
 
+/**
+ * The tools that get a slot of their own, in row order.
+ *
+ * The shape tools are not here - they share one slot, rendered by `ShapeMenu`
+ * between Arrow and Text. See `SHAPE_TOOLS` in types.ts for why arrow stayed
+ * out here on its own.
+ */
 const TOOLS: {
   tool: Tool;
   label: string;
@@ -35,9 +40,6 @@ const TOOLS: {
 }[] = [
   { tool: "select", label: "Select", hint: "V", Icon: SelectIcon },
   { tool: "arrow", label: "Arrow", hint: "A", Icon: ArrowIcon },
-  { tool: "rect", label: "Box", hint: "R", Icon: BoxIcon },
-  { tool: "highlight", label: "Highlight", hint: "H", Icon: HighlightIcon },
-  { tool: "ellipse", label: "Ellipse", hint: "O", Icon: CircleIcon },
   { tool: "text", label: "Text", hint: "T", Icon: TextIcon },
   { tool: "step", label: "Step", hint: "S", Icon: StepIcon },
   { tool: "blur", label: "Blur", hint: "B", Icon: BlurIcon },
@@ -46,6 +48,9 @@ const TOOLS: {
   { tool: "ocr", label: "Copy text", hint: "G", Icon: OcrIcon },
   { tool: "scan", label: "Scan code", hint: "Q", Icon: ScanIcon },
 ];
+
+/** Where the shape menu sits in the row: straight after Arrow. */
+const SHAPE_MENU_AFTER: Tool = "arrow";
 
 interface Props {
   /** Tools this platform cannot run, shown but not selectable. */
@@ -141,23 +146,27 @@ export default function Toolbar({
           const active = value === tool;
           const disabled = disabledTools?.includes(value) ?? false;
           return (
-            <button
-              key={value}
-              type="button"
-              role="radio"
-              aria-checked={active}
-              className={active ? "seg-btn active" : "seg-btn"}
-              disabled={disabled}
-              onClick={() => onToolChange(value)}
-              title={
-                disabled
-                  ? `${label} is not available on this platform yet`
-                  : `${label} (${hint})`
-              }
-              aria-label={label}
-            >
-              <Icon size={18} />
-            </button>
+            <Fragment key={value}>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={active}
+                className={active ? "seg-btn active" : "seg-btn"}
+                disabled={disabled}
+                onClick={() => onToolChange(value)}
+                title={
+                  disabled
+                    ? `${label} is not available on this platform yet`
+                    : `${label} (${hint})`
+                }
+                aria-label={label}
+              >
+                <Icon size={18} />
+              </button>
+              {value === SHAPE_MENU_AFTER && (
+                <ShapeMenu tool={tool} onToolChange={onToolChange} />
+              )}
+            </Fragment>
           );
         })}
       </div>

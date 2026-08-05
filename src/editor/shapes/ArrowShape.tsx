@@ -2,11 +2,12 @@ import { Arrow, Circle, Group, Line } from "react-konva";
 import type { ArrowAnnotation } from "../../lib/types";
 
 /**
- * An arrow with draggable endpoints.
+ * An arrow with draggable endpoints, or - with `heads: "none"` - a plain line.
  *
  * A Konva Transformer would scale the arrowhead along with the shaft, which looks
  * wrong, so when selected the arrow grows two handles instead and the tail/head
- * are edited directly.
+ * are edited directly. A line wants the same two handles, which is why it is
+ * this component rather than one of its own.
  */
 interface Props {
   annotation: ArrowAnnotation;
@@ -26,6 +27,8 @@ export default function ArrowShape({
 }: Props) {
   const { x, y, points, stroke, strokeWidth } = annotation;
   const [x1, y1, x2, y2] = points;
+  // Absent means an arrow: every one saved before the line tool existed.
+  const headed = (annotation.heads ?? "end") !== "none";
 
   const moveEndpoint = (index: 0 | 1, nextX: number, nextY: number) => {
     const next: [number, number, number, number] = [...points];
@@ -70,19 +73,21 @@ export default function ArrowShape({
         shadowBlur={strokeWidth}
         shadowOpacity={0.3}
       />
-      <Arrow
-        points={points}
-        fill={stroke}
-        strokeEnabled={false}
-        pointerLength={strokeWidth * 3}
-        pointerWidth={strokeWidth * 3}
-        lineJoin="round"
-        // The shaft above carries the hit area for the whole arrow.
-        listening={false}
-        shadowColor="#000000"
-        shadowBlur={strokeWidth}
-        shadowOpacity={0.3}
-      />
+      {headed && (
+        <Arrow
+          points={points}
+          fill={stroke}
+          strokeEnabled={false}
+          pointerLength={strokeWidth * 3}
+          pointerWidth={strokeWidth * 3}
+          lineJoin="round"
+          // The shaft above carries the hit area for the whole arrow.
+          listening={false}
+          shadowColor="#000000"
+          shadowBlur={strokeWidth}
+          shadowOpacity={0.3}
+        />
+      )}
       {selected &&
         ([
           [x1, y1, 0],

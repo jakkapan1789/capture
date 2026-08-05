@@ -44,7 +44,12 @@ export default function CaptureActions({
         type="button"
         className="icon-btn accent capture-menu-btn"
         onClick={openMenu}
-        title="Capture"
+        // Dropped while the menu is open. A native tooltip does not go away when
+        // the thing it describes is clicked - it stays until the pointer moves -
+        // so hovering, waiting, then clicking left "Capture" floating on top of
+        // the menu it had just opened. Removing the attribute dismisses it.
+        // `aria-label` carries the name regardless, so nothing is lost.
+        title={menuAt ? undefined : "Capture"}
         aria-label="Capture"
         aria-haspopup="menu"
         aria-expanded={menuAt !== null}
