@@ -1,0 +1,54 @@
+<!--
+  Source artwork for the OS icon set (Dock, taskbar, installer, .icns/.ico).
+
+  Same mark as crab-mark.svg, but on a dark rounded-square plate. The bare mark
+  is right inside the app, where it sits on the app's own surface; an application
+  icon is judged next to other icons that all fill their square, and a
+  transparent one reads as smaller than its neighbours at the same nominal size.
+  The plate uses the app's own window background, so the icon and the app it
+  opens are recognisably the same thing.
+
+  Regenerate the PNG/ICO/ICNS set from this file with `npm run icons`.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="Crab">
+  <defs>
+    <linearGradient id="crab-plate" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#26282F"/>
+      <stop offset="1" stop-color="#131418"/>
+    </linearGradient>
+    <linearGradient id="crab-shell" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FF8A4C"/>
+      <stop offset="1" stop-color="#E0342B"/>
+    </linearGradient>
+    <mask id="crab-eyes">
+      <rect x="0" y="0" width="64" height="64" fill="#fff"/>
+      <circle cx="25" cy="34" r="3" fill="#000"/>
+      <circle cx="39" cy="34" r="3" fill="#000"/>
+    </mask>
+  </defs>
+
+  <rect x="0" y="0" width="1024" height="1024" rx="228" fill="url(#crab-plate)"/>
+
+  <!-- The mark spans 58 of its own 64 units, so this puts it across ~62% of the
+       plate - enough margin that the claws do not crowd the corner radius. -->
+  <g transform="translate(160,160) scale(11)">
+    <g transform="translate(0,-1.5)">
+      <g stroke="url(#crab-shell)" stroke-width="4" stroke-linecap="round" fill="none">
+        <path d="M15 40 L5 41"/>
+        <path d="M16 44 L6 49"/>
+        <path d="M20 47 L14 54"/>
+        <path d="M49 40 L59 41"/>
+        <path d="M48 44 L58 49"/>
+        <path d="M44 47 L50 54"/>
+        <path d="M18 29 L12 21"/>
+        <path d="M46 29 L52 21"/>
+      </g>
+
+      <path d="M10 18 L8.43 11.18 A7 7 0 1 1 3.18 16.43 Z" fill="url(#crab-shell)"/>
+      <path d="M54 18 L55.57 11.18 A7 7 0 1 0 60.82 16.43 Z" fill="url(#crab-shell)"/>
+
+      <path d="M23 26 H41 A11 11 0 0 1 52 37 V40 A7 7 0 0 1 45 47 H19 A7 7 0 0 1 12 40 V37 A11 11 0 0 1 23 26 Z"
+            fill="url(#crab-shell)" mask="url(#crab-eyes)"/>
+    </g>
+  </g>
+</svg>

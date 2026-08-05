@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
-# Build and launch FITS Capture as a real .app, so macOS will grant it Screen
+# Build and launch Crab as a real .app, so macOS will grant it Screen
 # Recording permission.
 #
 # `tauri dev` runs the bare binary from target/debug. That binary has no
 # Info.plist and is linker-signed with a hash of its own contents
-# ("capture-9e96e427a2fa24ed"), so macOS has nothing stable to attach a TCC
+# ("crab-9e96e427a2fa24ed"), so macOS has nothing stable to attach a TCC
 # grant to: the app never appears in Screen & System Audio Recording, and any
 # permission it does inherit belongs to the terminal that launched it.
 #
@@ -22,7 +22,7 @@
 #      certificate - an Apple Development one is fine, it need not be a Developer
 #      ID - gives instead
 #
-#          designated => identifier "com.fits.capture" and
+#          designated => identifier "io.github.jakkapan.crab" and
 #                        anchor apple generic and certificate leaf[...] = ...
 #
 #      which has no cdhash in it and therefore survives rebuilds.
@@ -34,7 +34,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CONFIG="src-tauri/tauri.conf.json"
-APP="src-tauri/target/debug/bundle/macos/FITS Capture.app"
+APP="src-tauri/target/debug/bundle/macos/Crab.app"
 
 # Read the identifier from the config rather than repeating it here, so this
 # cannot drift from what the app is actually built as.
@@ -72,7 +72,7 @@ cat <<NOTE
 
 If capture comes back as your wallpaper with every window missing, macOS has not
 granted permission yet. The app asks on first capture; if the prompt does not
-appear, enable "FITS Capture" in:
+appear, enable "Crab" in:
 
   System Settings -> Privacy & Security -> Screen & System Audio Recording
 

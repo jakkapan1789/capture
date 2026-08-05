@@ -1,12 +1,13 @@
-# FITS Capture
+<img src="assets/crab-mark.svg" alt="" width="72" align="left" hspace="12" vspace="4">
 
-Internal screen capture and annotation tool for FITS.
+# Crab
 
-A lightweight capture tool: as small as Greenshot, with annotation closer to
-Snagit — numbered step badges, clean blur, QR and barcode scanning — and a
-history that lets you reopen an old capture and keep editing it.
+A lightweight screen capture and annotation tool: as small as Greenshot, with
+annotation closer to Snagit — numbered step badges, clean blur, QR and barcode
+scanning — and a history that lets you reopen an old capture and keep editing it.
 
-Distributed inside the company only; it is not published anywhere.
+Written to take the tedium out of writing things up, and free for anyone to use
+under the MIT licence.
 
 Built with [Tauri 2](https://tauri.app) (Rust + system WebView, so the bundle
 stays a few megabytes rather than a few hundred) and
@@ -69,7 +70,7 @@ Grant the permission once after the first signed build. If an earlier unsigned
 build already left an entry, clear it first:
 
 ```sh
-tccutil reset ScreenCapture com.fits.capture
+tccutil reset ScreenCapture io.github.jakkapan.crab
 ```
 
 Permission is granted per binary, so a debug build, a release build and the test
@@ -94,7 +95,19 @@ git push --follow-tags
 
 ## Licence
 
-MIT — see [LICENSE](LICENSE).
+Crab is MIT — see [LICENSE](LICENSE). Free to use, modify and redistribute,
+commercially included; the only condition is that the copyright and permission
+notice come with it.
 
-Bundled dependencies keep their own licences; `xcap` is Apache-2.0, which
-requires its attribution to travel with the app. The About window lists them.
+Its dependencies keep their own licences, and several of those are conditional:
+`xcap` and `tao` are Apache-2.0, whose section 4 requires a copy of the licence
+to reach every recipient, and MIT itself requires its notice to travel with the
+binary. So the full text of every licence is generated from the real dependency
+graph into [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), bundled inside the
+app, and readable from the About window.
+
+Regenerate it whenever a dependency changes:
+
+```sh
+npm run notices
+```

@@ -57,9 +57,9 @@ export default function PermissionDialog({ onClose }: Props) {
               <ol className="permission-steps">
                 <li>Open Privacy &amp; Security → Screen &amp; System Audio Recording.</li>
                 <li>
-                  Turn on <strong>Capture</strong>.
+                  Turn on <strong>{__PRODUCT_NAME__}</strong>.
                 </li>
-                <li>Quit and reopen Capture — macOS only applies this on restart.</li>
+                <li>Quit and reopen {__PRODUCT_NAME__} — macOS only applies this on restart.</li>
               </ol>
             )}
           </div>

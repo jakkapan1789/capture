@@ -1,5 +1,5 @@
 {
-  "name": "fits-capture",
+  "name": "crab",
   "private": true,
   "version": "0.4.2",
   "type": "module",
@@ -9,6 +9,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "dev:app": "bash scripts/run-macos.sh",
+    "icons": "bash scripts/generate-icons.sh",
+    "notices": "node scripts/generate-notices.mjs",
     "check:capabilities": "node scripts/check-capabilities.mjs"
   },
   "dependencies": {
@@ -32,6 +34,6 @@
     "vite": "^7.0.4"
   },
   "license": "MIT",
-  "author": "FITS",
-  "description": "Internal screen capture and annotation tool for FITS."
+  "author": "Jakkapan Pakeerat",
+  "description": "Screen capture with annotations you can always re-edit."
 }

@@ -401,7 +401,7 @@ export default function SettingsDialog({ onClose, onShowAbout, onSettingsChange 
           {/* Left-aligned: About is not an action on these settings. */}
           <button type="button" className="btn btn-quiet" onClick={onShowAbout}>
             <InfoIcon size={15} />
-            About Capture
+            About {__PRODUCT_NAME__}
           </button>
           <div className="modal-footer-spacer" />
           <button type="button" className="btn" onClick={onClose}>

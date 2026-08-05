@@ -62,6 +62,46 @@ export const CircleIcon = (props: { size?: number }) => (
   </Svg>
 );
 
+/* Shape tools that live in the toolbar's shape menu. Drawn on the same grid and
+   at the same weight as the rest, so a menu of them reads as one set. */
+
+export const LineIcon = (props: { size?: number }) => (
+  <Svg {...props}>
+    <path d="M5 19 L19 5" />
+  </Svg>
+);
+
+export const RoundRectIcon = (props: { size?: number }) => (
+  <Svg {...props}>
+    <rect x="3.5" y="5" width="17" height="14" rx="5" />
+  </Svg>
+);
+
+export const BubbleIcon = (props: { size?: number }) => (
+  <Svg {...props}>
+    <path d="M6 4.5 H18 A2.5 2.5 0 0 1 20.5 7 V14 A2.5 2.5 0 0 1 18 16.5 H11.5 L7 20.5 V16.5 H6 A2.5 2.5 0 0 1 3.5 14 V7 A2.5 2.5 0 0 1 6 4.5 Z" />
+  </Svg>
+);
+
+export const StarIcon = (props: { size?: number }) => (
+  <Svg {...props}>
+    <path d="M12 3 L14.85 9.15 L21.5 9.9 L16.6 14.4 L17.95 21 L12 17.7 L6.05 21 L7.4 14.4 L2.5 9.9 L9.15 9.15 Z" />
+  </Svg>
+);
+
+export const HexagonIcon = (props: { size?: number }) => (
+  <Svg {...props}>
+    <path d="M12 2.8 L20 7.4 L20 16.6 L12 21.2 L4 16.6 L4 7.4 Z" />
+  </Svg>
+);
+
+/** A downward caret: this button opens a menu rather than acting on its own. */
+export const ChevronDownIcon = (props: { size?: number }) => (
+  <Svg {...props}>
+    <path d="M6 9.5 L12 15 L18 9.5" />
+  </Svg>
+);
+
 export const TextIcon = (props: { size?: number }) => (
   <Svg {...props}>
     <path d="M5 7 V4.5 H19 V7" />
@@ -350,4 +390,62 @@ export const MonitorIcon = (props: { size?: number }) => (
     <path d="M8.5 20.5 H15.5" />
     <path d="M12 17 V20.5" />
   </Svg>
+);
+
+/* ---------- brand ---------- */
+
+/**
+ * The Crab mark, as shipped in the application icon.
+ *
+ * The only thing in this file that is not a stroked `currentColor` glyph on the
+ * 24x24 grid: this is the product's mark rather than a UI symbol, so it keeps its
+ * own geometry and its own colour. `assets/crab-mark.svg` is the same drawing and
+ * the two must not drift - `assets/crab-icon.svg` is what the OS icon set is
+ * generated from, and an About window showing something else would look like a
+ * different application.
+ */
+export const CrabMark = ({ size = 40 }: { size?: number }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 64 64"
+    aria-hidden="true"
+    focusable="false"
+  >
+    <defs>
+      <linearGradient id="crab-shell" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stopColor="#FF8A4C" />
+        <stop offset="1" stopColor="#E0342B" />
+      </linearGradient>
+      {/* The eyes are holes rather than painted dots, so they read the same on
+          whatever the mark is sitting on. */}
+      <mask id="crab-eyes">
+        <rect x="0" y="0" width="64" height="64" fill="#fff" />
+        <circle cx="25" cy="34" r="3" fill="#000" />
+        <circle cx="39" cy="34" r="3" fill="#000" />
+      </mask>
+    </defs>
+
+    <g transform="translate(0,-1.5)">
+      <g stroke="url(#crab-shell)" strokeWidth={4} strokeLinecap="round" fill="none">
+        <path d="M15 40 L5 41" />
+        <path d="M16 44 L6 49" />
+        <path d="M20 47 L14 54" />
+        <path d="M49 40 L59 41" />
+        <path d="M48 44 L58 49" />
+        <path d="M44 47 L50 54" />
+        <path d="M18 29 L12 21" />
+        <path d="M46 29 L52 21" />
+      </g>
+
+      <path d="M10 18 L8.43 11.18 A7 7 0 1 1 3.18 16.43 Z" fill="url(#crab-shell)" />
+      <path d="M54 18 L55.57 11.18 A7 7 0 1 0 60.82 16.43 Z" fill="url(#crab-shell)" />
+
+      <path
+        d="M23 26 H41 A11 11 0 0 1 52 37 V40 A7 7 0 0 1 45 47 H19 A7 7 0 0 1 12 40 V37 A11 11 0 0 1 23 26 Z"
+        fill="url(#crab-shell)"
+        mask="url(#crab-eyes)"
+      />
+    </g>
+  </svg>
 );

@@ -454,32 +454,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "capture"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "image",
- "objc2",
- "objc2-foundation",
- "objc2-vision",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-clipboard-manager",
- "tauri-plugin-dialog",
- "tauri-plugin-fs",
- "tauri-plugin-global-shortcut",
- "tauri-plugin-opener",
- "tokio",
- "trash",
- "windows 0.62.2",
- "windows-core 0.62.2",
- "windows-future 0.3.2",
- "xcap",
-]
-
-[[package]]
 name = "cargo-platform"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -708,6 +682,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b2a41393f66f16b0823bb79094d54ac5fbd34ab292ddafb9a0456ac9f87d201"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "crab"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "image",
+ "objc2",
+ "objc2-foundation",
+ "objc2-vision",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-clipboard-manager",
+ "tauri-plugin-dialog",
+ "tauri-plugin-fs",
+ "tauri-plugin-global-shortcut",
+ "tauri-plugin-opener",
+ "tokio",
+ "trash",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "windows-future 0.3.2",
+ "xcap",
 ]
 
 [[package]]

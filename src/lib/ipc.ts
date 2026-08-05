@@ -76,7 +76,7 @@ export const CAPTURES_SWEPT = "capture://swept";
 /** Error string the capture commands return in that case. */
 export const PERMISSION_DENIED_ERROR = "screen-recording-permission-denied";
 
-/** Raised by the macOS menu's "About Capture" item. */
+/** Raised by the macOS menu's "About <product>" item. */
 export const MENU_ABOUT = "menu://about";
 
 export interface AppInfo {
@@ -89,6 +89,14 @@ export interface AppInfo {
 }
 
 export const appInfo = () => invoke<AppInfo>("app_info");
+
+/**
+ * The bundled THIRD-PARTY-NOTICES.md, in full.
+ *
+ * Half a megabyte of licence text, so it is fetched when About asks for it
+ * rather than shipped in the frontend bundle.
+ */
+export const thirdPartyNotices = () => invoke<string>("third_party_notices");
 
 /** Absolute path of a capture's PNG, for revealing it in the file manager. */
 export const captureFilePath = (id: string) =>

@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Serialize;
+use tauri::path::BaseDirectory;
 use tauri::{
     AppHandle, Emitter, Manager, Runtime, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     Window,
@@ -156,13 +157,17 @@ where
         .map_err(|error| format!("background work did not finish: {error}"))?
 }
 
-/// Product names this app has shipped under, oldest first.
+/// Product names this app has shipped under, newest first.
 ///
 /// The storage root is named after the product, so renaming the product moves
 /// it. Every name it has ever had has to stay listed here or the library
 /// written under that name becomes unreachable - to the user, indistinguishable
 /// from having lost every capture they ever took.
-const PREVIOUS_PRODUCT_NAMES: &[&str] = &["Capture"];
+///
+/// Newest first because the search below stops at the first folder it finds: a
+/// user who has both "Capture" and "FITS Capture" lying around should be given
+/// back the one they were most recently working in.
+const PREVIOUS_PRODUCT_NAMES: &[&str] = &["FITS Capture", "Capture"];
 
 /// Bundle identifiers this app has shipped under, newest first.
 ///
@@ -172,20 +177,20 @@ const PREVIOUS_PRODUCT_NAMES: &[&str] = &["Capture"];
 /// silently starts looking for one that has never existed. A library still
 /// sitting under a previous identifier would become unreachable, which to the
 /// user is indistinguishable from every capture having been deleted.
-const PREVIOUS_IDENTIFIERS: &[&str] = &["com.jakkapanpakeerat.capture"];
+const PREVIOUS_IDENTIFIERS: &[&str] = &["com.fits.capture", "com.jakkapanpakeerat.capture"];
 
 /// Where everything this app owns lives.
 ///
 /// Named after the product rather than the bundle identifier: Tauri's
 /// `app_data_dir()` returns a folder named after the identifier, which put the
-/// author's name in a path users see. `<data dir>/FITS Capture` is what someone
+/// author's name in a path users see. `<data dir>/Crab` is what someone
 /// browsing their own files would expect to find.
 fn storage_root<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     let name = app
         .config()
         .product_name
         .clone()
-        .unwrap_or_else(|| "FITS Capture".to_string());
+        .unwrap_or_else(|| "Crab".to_string());
 
     let data_dir = app
         .path()
@@ -1219,7 +1224,7 @@ pub fn app_info<R: Runtime>(app: AppHandle<R>) -> Result<AppInfo, String> {
     let config = app.config();
 
     Ok(AppInfo {
-        name: config.product_name.clone().unwrap_or_else(|| "FITS Capture".into()),
+        name: config.product_name.clone().unwrap_or_else(|| "Crab".into()),
         version: config
             .version
             .clone()
@@ -1230,6 +1235,31 @@ pub fn app_info<R: Runtime>(app: AppHandle<R>) -> Result<AppInfo, String> {
         storage_dir: storage_root(&app)?.to_string_lossy().into_owned(),
     })
 }
+
+/// The full text of every third-party licence this app is distributed under.
+///
+/// Read from a bundled resource rather than compiled into the frontend: the file
+/// is over half a megabyte of licence text, and it is only ever looked at from
+/// one button in About. Bundling it keeps the obligation satisfied - MIT and
+/// Apache-2.0 both require their text to reach whoever receives the binary, and
+/// a resource inside the `.app`/`.msi` does reach them - without putting it in
+/// the JavaScript every window parses at startup.
+///
+/// Regenerate it with `npm run notices` when dependencies change.
+#[tauri::command]
+pub fn third_party_notices<R: Runtime>(app: AppHandle<R>) -> Result<String, String> {
+    let path = app
+        .path()
+        .resolve(NOTICES_FILE, BaseDirectory::Resource)
+        .map_err(|e| format!("could not locate the licence notices: {e}"))?;
+
+    std::fs::read_to_string(&path)
+        .map_err(|e| format!("could not read {}: {e}", path.display()))
+}
+
+/// Bundled as a resource by `bundle.resources` in tauri.conf.json. The name has
+/// to match the value there, and nothing checks that for us.
+const NOTICES_FILE: &str = "THIRD-PARTY-NOTICES.md";
 
 /* ---------- settings ---------- */
 

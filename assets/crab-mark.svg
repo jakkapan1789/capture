@@ -1,0 +1,45 @@
+<!--
+  The Crab mark.
+
+  Geometric and flat on purpose: the same drawing has to survive being the 16px
+  favicon, the 32px Windows tray icon and a 1024px .icns. Everything is built
+  from three primitives - a domed shell, two wedge-cut discs for claws and six
+  round-capped strokes for legs - so nothing thins out or fills in when scaled
+  down. The eyes are holes in the shell rather than painted dots, which keeps
+  them readable on a light and a dark background alike.
+
+  Content sits inside x 3..61, y 9.5..54.5 and is centred on (32, 32), so this
+  can be dropped into a larger canvas with a plain translate + scale.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Crab">
+  <defs>
+    <linearGradient id="crab-shell" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FF8A4C"/>
+      <stop offset="1" stop-color="#E0342B"/>
+    </linearGradient>
+    <mask id="crab-eyes">
+      <rect x="0" y="0" width="64" height="64" fill="#fff"/>
+      <circle cx="25" cy="34" r="3" fill="#000"/>
+      <circle cx="39" cy="34" r="3" fill="#000"/>
+    </mask>
+  </defs>
+
+  <g transform="translate(0,-1.5)">
+    <g stroke="url(#crab-shell)" stroke-width="4" stroke-linecap="round" fill="none">
+      <path d="M15 40 L5 41"/>
+      <path d="M16 44 L6 49"/>
+      <path d="M20 47 L14 54"/>
+      <path d="M49 40 L59 41"/>
+      <path d="M48 44 L58 49"/>
+      <path d="M44 47 L50 54"/>
+      <path d="M18 29 L12 21"/>
+      <path d="M46 29 L52 21"/>
+    </g>
+
+    <path d="M10 18 L8.43 11.18 A7 7 0 1 1 3.18 16.43 Z" fill="url(#crab-shell)"/>
+    <path d="M54 18 L55.57 11.18 A7 7 0 1 0 60.82 16.43 Z" fill="url(#crab-shell)"/>
+
+    <path d="M23 26 H41 A11 11 0 0 1 52 37 V40 A7 7 0 0 1 45 47 H19 A7 7 0 0 1 12 40 V37 A11 11 0 0 1 23 26 Z"
+          fill="url(#crab-shell)" mask="url(#crab-eyes)"/>
+  </g>
+</svg>

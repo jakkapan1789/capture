@@ -140,6 +140,7 @@ pub fn run() {
             commands::text_recognition_available,
             commands::recognize_text,
             commands::app_info,
+            commands::third_party_notices,
             commands::get_settings,
             commands::set_capture_hotkey,
             commands::update_preferences,
@@ -168,15 +169,24 @@ fn install_menu(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> 
 
         let handle = app.handle();
 
+        // Taken from the config rather than written out, so renaming the product
+        // renames the menu with it. The menu bar is the one place a stale name
+        // would sit in front of the user permanently.
+        let name = handle
+            .config()
+            .product_name
+            .clone()
+            .unwrap_or_else(|| "Crab".to_string());
+
         let app_menu = Submenu::with_items(
             handle,
-            "Capture",
+            &name,
             true,
             &[
                 // A custom item rather than the predefined one: the predefined
                 // About opens a native panel, which would mean two different
                 // About screens saying different things.
-                &MenuItem::with_id(handle, MENU_ABOUT, "About Capture", true, None::<&str>)?,
+                &MenuItem::with_id(handle, MENU_ABOUT, format!("About {name}"), true, None::<&str>)?,
                 &PredefinedMenuItem::separator(handle)?,
                 &PredefinedMenuItem::hide(handle, None)?,
                 &PredefinedMenuItem::hide_others(handle, None)?,

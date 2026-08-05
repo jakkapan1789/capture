@@ -537,6 +537,80 @@ button {
   outline-offset: 1px;
 }
 
+/* ---------- shape menu ---------- */
+
+/* The anchor the popover is positioned against. `position: relative` here rather
+   than on the toolbar, so the menu tracks its own button as the row reflows. */
+.shape-menu {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+/* One button that opens the menu, carrying the armed shape and a caret. Wider
+   than a plain tool button because it holds two glyphs; the gap is tight so they
+   read as one control rather than two things that happen to be adjacent. */
+.shape-trigger {
+  width: auto;
+  gap: 1px;
+  padding: 0 5px 0 6px;
+}
+
+/* Held open: the button stays lit while its menu is showing, so it is obvious
+   which control the floating panel belongs to. */
+.shape-trigger.open:not(.active) {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+}
+
+/* Portalled to <body> and pinned to the viewport, because the toolbar clips its
+   own overflow - see the note on `.toolbar`. `left`/`top` are set inline from
+   the button's measured position; the translate centres it on the button. */
+.shape-popover {
+  position: fixed;
+  transform: translateX(-50%);
+  z-index: 60;
+  display: grid;
+  grid-template-columns: repeat(2, auto);
+  gap: 2px;
+  padding: 6px;
+  border-radius: 12px;
+  background: #202227;
+  border: 1px solid var(--line);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+}
+
+.shape-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 36px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    color 120ms ease;
+}
+
+.shape-option:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.shape-option.active {
+  background: var(--blue);
+  color: #fff;
+}
+
+.shape-option:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
+}
+
 /* Action labels are the first thing to go when the toolbar runs out of room;
    the icons still carry the meaning, and every button keeps its tooltip. */
 @media (max-width: 1080px) {
@@ -1546,9 +1620,10 @@ button {
   height: 62px;
   flex-shrink: 0;
   border-radius: 15px;
-  background: linear-gradient(150deg, #3b82f6, #1d4ed8);
-  color: #fff;
-  box-shadow: 0 6px 18px rgba(29, 78, 216, 0.45);
+  /* The application icon's own plate, so About shows the thing the user clicked
+     in the Dock rather than a lookalike. */
+  background: linear-gradient(180deg, #26282f, #131418);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
 }
 
 .about-identity h2 {
@@ -1678,6 +1753,25 @@ button {
 .about-licence {
   color: var(--muted);
   white-space: nowrap;
+}
+
+/* Half a megabyte of licence text. It scrolls inside its own box rather than
+   growing the dialog, which the window is far too small to allow, and wraps
+   rather than scrolling sideways - Apache-2.0's text is hard-wrapped wide. */
+.about-notice-text {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  max-height: 240px;
+  overflow-y: auto;
+  border-radius: 8px;
+  background: #17181c;
+  border: 1px solid var(--line);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 
 .modal-footer-spacer {

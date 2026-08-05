@@ -45,9 +45,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.ref_name }}
-          releaseName: FITS Capture ${{ github.ref_name }}
+          releaseName: Crab ${{ github.ref_name }}
           releaseBody: |
-            Internal build. Windows installer (`.msi`), 64-bit.
+            Windows installer (`.msi`), 64-bit.
 
             The build is not code-signed, so SmartScreen will warn on first run:
             *More info* → *Run anyway*.

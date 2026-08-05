@@ -18,6 +18,9 @@ npm run dev                    # frontend only, no backend - IPC calls will fail
 npx tsc --noEmit               # frontend typecheck
 npm run build                  # tsc + vite build
 
+npm run icons                  # regenerate the icon set from assets/crab-icon.svg
+npm run notices                # regenerate THIRD-PARTY-NOTICES.md from the dep graph
+
 cd src-tauri
 cargo test --lib                                  # unit tests
 cargo test --lib thumbnails_keep -- --nocapture   # single test by name substring
@@ -93,6 +96,21 @@ fails at runtime in the click that needed it. `tsc` sees a valid import and the
 headless harness stubs `invoke`, so neither notices. `npm run build` runs
 `scripts/check-capabilities.mjs`, which cross-references the frontend's imports
 against the granted list — adding a new plugin call means adding it to that map.
+
+**Renaming the app moves the user's library.** `storage_root()` is
+`<data dir>/<product name>`, so changing `productName` — or the identifier, which
+`app_data_dir()` is named after — points the app at a folder that has never
+existed. Every name and identifier the app has shipped under has to stay in
+`PREVIOUS_PRODUCT_NAMES` / `PREVIOUS_IDENTIFIERS` in `commands.rs`, newest first,
+or an existing user's whole history silently disappears.
+
+**Adding a dependency is a licence obligation.** Almost everything here is MIT or
+Apache-2.0, and both only grant their permissions on the condition that their
+text reaches whoever receives the binary — a list of SPDX identifiers does not
+satisfy either. `npm run notices` regenerates `THIRD-PARTY-NOTICES.md` from the
+real dependency graph (macOS ∪ Windows, runtime deps only); it is bundled as a
+Tauri resource and shown in About. Run it after any dependency change. It exits
+non-zero rather than writing a file with a package it has no licence text for.
 
 ## Verifying frontend changes
 
