@@ -43,7 +43,7 @@ jobs:
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/msi/*.msi
-            src-tauri/target/portable/*.zip
+            src-tauri/target/portable/*.exe
           if-no-files-found: error
 
   macos:

@@ -48,9 +48,14 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: Crab ${{ github.ref_name }}
           releaseBody: |
-            Windows, 64-bit. Either the installer (`.msi`) or the portable
-            build (`-portable-x64.zip`) — unzip that anywhere and run
-            `Crab.exe`, no installation and no admin rights.
+            Windows, 64-bit. Either the installer (`.msi`) or `Crab-*-x64.exe`,
+            which is the whole app in one file — download it anywhere and run
+            it, no installation and no admin rights. It needs the Edge WebView2
+            runtime, which Windows 11 and any up-to-date Windows 10 already
+            have.
+
+            Captures live in `%APPDATA%\Crab` either way, so the two builds see
+            the same library.
 
             The build is not code-signed, so SmartScreen will warn on first run:
             *More info* → *Run anyway*.
@@ -66,5 +71,5 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           npm run build:portable -- --skip-build --target ${{ matrix.target }}
-          $zip = Get-ChildItem src-tauri/target/portable/*.zip | Select-Object -First 1
-          gh release upload ${{ github.ref_name }} $zip.FullName --clobber
+          $exe = Get-ChildItem src-tauri/target/portable/*.exe | Select-Object -First 1
+          gh release upload ${{ github.ref_name }} $exe.FullName --clobber

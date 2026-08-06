@@ -7,7 +7,6 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Serialize;
-use tauri::path::BaseDirectory;
 use tauri::{
     AppHandle, Emitter, Manager, Runtime, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     Window,
@@ -1238,28 +1237,26 @@ pub fn app_info<R: Runtime>(app: AppHandle<R>) -> Result<AppInfo, String> {
 
 /// The full text of every third-party licence this app is distributed under.
 ///
-/// Read from a bundled resource rather than compiled into the frontend: the file
-/// is over half a megabyte of licence text, and it is only ever looked at from
-/// one button in About. Bundling it keeps the obligation satisfied - MIT and
-/// Apache-2.0 both require their text to reach whoever receives the binary, and
-/// a resource inside the `.app`/`.msi` does reach them - without putting it in
-/// the JavaScript every window parses at startup.
+/// Compiled into the binary rather than shipped beside it. It used to be a Tauri
+/// resource, which works for the installers but not for the portable build: that
+/// is one executable someone copies onto a machine by itself, and a licence text
+/// in a file next to it is one the binary can arrive without. MIT and Apache-2.0
+/// both only grant their permissions on the condition that their text reaches
+/// whoever receives the binary, so it has to be *in* the binary.
 ///
-/// Regenerate it with `npm run notices` when dependencies change.
+/// It is still kept out of the frontend - half a megabyte of licence text that
+/// only one button in About ever looks at has no business in the JavaScript
+/// every window parses at startup. In the executable it costs image size and
+/// nothing else; nothing reads it until the button is pressed.
+///
+/// `include_str!` also makes the file a build dependency, so editing it rebuilds
+/// the binary. Regenerate it with `npm run notices` when dependencies change.
+const NOTICES: &str = include_str!("../../THIRD-PARTY-NOTICES.md");
+
 #[tauri::command]
-pub fn third_party_notices<R: Runtime>(app: AppHandle<R>) -> Result<String, String> {
-    let path = app
-        .path()
-        .resolve(NOTICES_FILE, BaseDirectory::Resource)
-        .map_err(|e| format!("could not locate the licence notices: {e}"))?;
-
-    std::fs::read_to_string(&path)
-        .map_err(|e| format!("could not read {}: {e}", path.display()))
+pub fn third_party_notices<R: Runtime>(_app: AppHandle<R>) -> Result<String, String> {
+    Ok(NOTICES.to_string())
 }
-
-/// Bundled as a resource by `bundle.resources` in tauri.conf.json. The name has
-/// to match the value there, and nothing checks that for us.
-const NOTICES_FILE: &str = "THIRD-PARTY-NOTICES.md";
 
 /* ---------- settings ---------- */
 

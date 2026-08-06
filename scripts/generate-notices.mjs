@@ -13,8 +13,9 @@
  * Software"; Apache-2.0 section 4(a) requires a copy of the licence to be given
  * to every recipient, and 4(d) requires the contents of any NOTICE file to be
  * reproduced. A list of names and SPDX identifiers satisfies neither - the texts
- * themselves have to travel with the binary. They are collected here, bundled as
- * an application resource (see `bundle.resources` in tauri.conf.json) and shown
+ * themselves have to travel with the binary. They are collected here, compiled
+ * into the executable by `include_str!` in commands.rs - beside it is not enough
+ * for the portable build, which is one file people copy on its own - and shown
  * in the About window.
  *
  * Scope is deliberately "everything that could plausibly be linked in": the union

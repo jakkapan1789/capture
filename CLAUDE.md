@@ -108,9 +108,12 @@ or an existing user's whole history silently disappears.
 Apache-2.0, and both only grant their permissions on the condition that their
 text reaches whoever receives the binary — a list of SPDX identifiers does not
 satisfy either. `npm run notices` regenerates `THIRD-PARTY-NOTICES.md` from the
-real dependency graph (macOS ∪ Windows, runtime deps only); it is bundled as a
-Tauri resource and shown in About. Run it after any dependency change. It exits
-non-zero rather than writing a file with a package it has no licence text for.
+real dependency graph (macOS ∪ Windows, runtime deps only); it is `include_str!`'d
+into the binary by `commands.rs` and shown in About. Run it after any dependency
+change. It exits non-zero rather than writing a file with a package it has no
+licence text for. Do not turn it back into a bundled resource — the portable
+Windows build is a single `.exe` people copy on its own, so a licence text
+sitting next to it is one the binary can arrive without.
 
 ## Verifying frontend changes
 
