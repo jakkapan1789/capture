@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "dev:app": "bash scripts/run-macos.sh",
+    "build:portable": "node scripts/build-portable.mjs",
     "icons": "bash scripts/generate-icons.sh",
     "notices": "node scripts/generate-notices.mjs",
     "check:capabilities": "node scripts/check-capabilities.mjs"

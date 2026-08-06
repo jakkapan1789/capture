@@ -93,6 +93,24 @@ git tag v0.2.0
 git push --follow-tags
 ```
 
+Each Windows release carries two things: the `.msi` installer, and a portable
+zip for machines where installing is not an option. Unzipped anywhere, it runs
+from that folder — no installer, no admin rights — and still keeps captures in
+`%APPDATA%\Crab`, so replacing the folder with a newer build keeps the library.
+It needs the Edge WebView2 runtime, which Windows 11 and any up-to-date Windows
+10 already have.
+
+Building one by hand, on a Windows machine:
+
+```sh
+npm run build:portable                 # → src-tauri/target/portable/Crab-<version>-portable-x64.zip
+npm run build:portable -- --skip-build # assemble from an existing tauri build
+```
+
+There is no cross-compiling it from macOS: `xcap` and WebView2 both need the
+MSVC toolchain. Run the **Build installers** workflow from the Actions tab
+instead — it uploads the portable zip next to the `.msi`.
+
 ## Licence
 
 Crab is MIT — see [LICENSE](LICENSE). Free to use, modify and redistribute,

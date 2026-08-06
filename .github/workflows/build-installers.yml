@@ -33,12 +33,17 @@ jobs:
       - run: npm ci
       - name: Build
         run: npm run tauri build
+      # The installer build already produced the executable this needs, so it
+      # only has to be assembled - see scripts/build-portable.mjs.
+      - name: Portable
+        run: npm run build:portable -- --skip-build
       - uses: actions/upload-artifact@v4
         with:
           name: crab-windows-${{ github.sha }}
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/portable/*.zip
           if-no-files-found: error
 
   macos:

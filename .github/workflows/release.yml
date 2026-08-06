@@ -5,8 +5,9 @@ name: Release
 #   # bump `version` in src-tauri/tauri.conf.json to match
 #   git commit -am "Release v0.3.0" && git tag v0.3.0 && git push --follow-tags
 #
-# Windows only, and only the .msi: this is distributed inside the company to
-# Windows machines. macOS is the development platform, built locally with
+# Windows only, as an .msi and a portable zip: this is distributed inside the
+# company to Windows machines, some of which cannot run an installer. macOS is
+# the development platform, built locally with
 # `npm run dev:app`, which passes its own --bundles and is unaffected by the
 # `targets` in tauri.conf.json.
 on:
@@ -47,7 +48,9 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: Crab ${{ github.ref_name }}
           releaseBody: |
-            Windows installer (`.msi`), 64-bit.
+            Windows, 64-bit. Either the installer (`.msi`) or the portable
+            build (`-portable-x64.zip`) — unzip that anywhere and run
+            `Crab.exe`, no installation and no admin rights.
 
             The build is not code-signed, so SmartScreen will warn on first run:
             *More info* → *Run anyway*.
@@ -55,3 +58,13 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: --target ${{ matrix.target }}
+
+      # Assembled from the executable tauri-action just built, and attached to
+      # the same draft release - see scripts/build-portable.mjs.
+      - name: Portable
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          npm run build:portable -- --skip-build --target ${{ matrix.target }}
+          $zip = Get-ChildItem src-tauri/target/portable/*.zip | Select-Object -First 1
+          gh release upload ${{ github.ref_name }} $zip.FullName --clobber
