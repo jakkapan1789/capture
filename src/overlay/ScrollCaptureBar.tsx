@@ -13,7 +13,20 @@
 import { useEffect, useRef, useState } from "react";
 
 import { CheckIcon, CrossIcon } from "../lib/icons";
-import type { ScrollProgress } from "../lib/ipc";
+import type { ScrollProgress, ScrollReason } from "../lib/ipc";
+
+/**
+ * What to say when frames stop joining on.
+ *
+ * One message for all three was why "scrolling capture does not work in this
+ * application" was as far as anyone could get: the causes are unrelated and so
+ * is what the user can do next. Only `exact` has nothing to report.
+ */
+const TROUBLE: Partial<Record<ScrollReason, string>> = {
+  repeats: "Rows here look identical - try including more of the window",
+  redrawn: "This app redraws as it scrolls - try display scaling at 100%",
+  changed: "This area is changing on its own, not scrolling",
+};
 
 /**
  * How often to take a frame.
@@ -40,7 +53,7 @@ interface Props {
 
 export default function ScrollCaptureBar({ onFrame, onStop, onCancel }: Props) {
   const [height, setHeight] = useState(0);
-  const [lost, setLost] = useState(false);
+  const [trouble, setTrouble] = useState<string | null>(null);
   const [stopping, setStopping] = useState(false);
 
   /**
@@ -62,8 +75,10 @@ export default function ScrollCaptureBar({ onFrame, onStop, onCancel }: Props) {
           setHeight(progress.height);
           // Sticky rather than momentary: the gap is in the finished picture
           // whatever happens next, so it should not blink out of sight a third
-          // of a second later.
-          if (progress.lost) setLost(true);
+          // of a second later. A later frame may fail differently, and the newer
+          // reason is the more useful one to be looking at.
+          const said = TROUBLE[progress.reason];
+          if (progress.lost && said) setTrouble(said);
         })
         .catch((error) => console.error("scrolling capture frame failed", error))
         .finally(() => {
@@ -102,11 +117,7 @@ export default function ScrollCaptureBar({ onFrame, onStop, onCancel }: Props) {
     <div className="scroll-bar">
       <div className="scroll-bar-status">
         <strong>{stopping ? "Saving…" : "Scroll the page"}</strong>
-        <span>
-          {lost
-            ? "Scrolled too fast - part was missed"
-            : `${height}px captured \u00b7 Esc to cancel`}
-        </span>
+        <span>{trouble ?? `${height}px captured \u00b7 Esc to cancel`}</span>
       </div>
 
       <button type="button" className="btn icon-only" onClick={cancel} title="Cancel (Esc)">

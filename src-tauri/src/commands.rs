@@ -558,6 +558,12 @@ pub struct ScrollProgress {
     /// True when the frames no longer overlapped, so content was skipped. The
     /// capture keeps going - the user can scroll back - but they should be told.
     pub lost: bool,
+    /// How this frame was joined on, or why it was not.
+    ///
+    /// Carried all the way out to the bar on screen. Which of the failures is
+    /// happening decides what can be done about it, and the only place that can
+    /// be established is the machine and the application it fails on.
+    pub reason: crate::stitch::Diagnosis,
 }
 
 /// Size of the floating bar the picker becomes once the area is chosen.
@@ -821,22 +827,17 @@ pub async fn add_scroll_frame<R: Runtime>(app: AppHandle<R>) -> Result<ScrollPro
         let frame = to_string_err(state.capture.capture_region(running.region))?;
         let advance = to_string_err(running.stitcher.push(frame.image))?;
 
-        Ok(match advance {
-            crate::stitch::Advance::Added(rows) => ScrollProgress {
-                added: rows,
-                height: running.stitcher.height(),
-                lost: false,
-            },
-            crate::stitch::Advance::Unchanged => ScrollProgress {
-                added: 0,
-                height: running.stitcher.height(),
-                lost: false,
-            },
-            crate::stitch::Advance::Lost => ScrollProgress {
-                added: 0,
-                height: running.stitcher.height(),
-                lost: true,
-            },
+        let (added, lost) = match advance {
+            crate::stitch::Advance::Added(rows) => (rows, false),
+            crate::stitch::Advance::Unchanged => (0, false),
+            crate::stitch::Advance::Lost => (0, true),
+        };
+
+        Ok(ScrollProgress {
+            added,
+            lost,
+            height: running.stitcher.height(),
+            reason: running.stitcher.diagnosis(),
         })
     })
     .await

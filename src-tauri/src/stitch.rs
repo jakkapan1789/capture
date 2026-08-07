@@ -51,6 +51,48 @@ const MATCH_BAND: u32 = 24;
 /// Distinct rows that make a band specific enough to measure an offset from.
 const ENOUGH_VARIETY: usize = 4;
 
+/// Segments a row is averaged down to when asking whether two rows are merely
+/// alike. Used only to explain a failure, never to decide where a frame goes.
+const SEGMENTS: usize = 24;
+
+/// How far a segment average may move and still count as the same row redrawn.
+const SEGMENT_TOLERANCE: u8 = 12;
+
+/// Rows sampled when explaining a failure, rather than all of them.
+///
+/// The explanation compares every sampled row against every row of the previous
+/// frame, so the cost is quadratic and it runs on the frame that just failed -
+/// which on an application this does not work with is every frame. Every fourth
+/// row says the same thing for a quarter of the price.
+const EXPLAIN_STRIDE: usize = 4;
+
+/// A row reduced to segment averages.
+type Mark = [u8; SEGMENTS];
+
+/// Why a frame joined on where it did, or why it did not.
+///
+/// This exists because "scrolling capture does not work in this application"
+/// was, for a long time, all anyone could say - and the three failures below
+/// want completely different things done about them. Reported out to the UI so
+/// the answer comes from the machine it fails on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Diagnosis {
+    /// Frames matched byte for byte, as a screen normally allows.
+    Exact,
+    /// No single offset fits, but the rows are all still there byte for byte.
+    /// A page of identical rows - a mail list, a table - genuinely cannot say
+    /// how far it moved.
+    Repeats,
+    /// The rows are recognisable but not identical: the application is drawing
+    /// its content afresh rather than moving it, so nothing matches exactly
+    /// anywhere. Fractional display scaling is the usual reason.
+    Redrawn,
+    /// The two frames have little in common. Whatever is in the region is
+    /// changing on its own rather than scrolling.
+    Changed,
+}
+
 /// What one frame added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Advance {
@@ -72,6 +114,8 @@ pub struct Stitcher {
     /// The frame the next one will be compared against, and its row hashes.
     previous: RgbaImage,
     previous_hashes: Vec<u64>,
+    /// What the last frame did, and why.
+    diagnosis: Diagnosis,
     /// Rows of pinned content along the bottom, once a match has revealed them.
     ///
     /// Held back rather than appended, so a status bar or sticky footer is
@@ -110,6 +154,39 @@ fn hash_rows(image: &RgbaImage) -> Vec<u64> {
         .collect()
 }
 
+/// Each row averaged down into `SEGMENTS` brightnesses.
+///
+/// A hash is no use for asking whether two rows are *nearly* the same, since
+/// hashing destroys exactly the nearness the question is about. So the marks
+/// stay as small arrays and get compared as numbers. Nothing on the matching
+/// path uses them - matching stays exact, which is what makes it trustworthy -
+/// and they are computed only when a frame has already failed to match.
+fn mark_rows(image: &RgbaImage) -> Vec<Mark> {
+    let width = image.width() as usize;
+    (0..image.height())
+        .map(|y| {
+            let row = row_bytes(image, y);
+            let mut mark = [0u8; SEGMENTS];
+            for (segment, slot) in mark.iter_mut().enumerate() {
+                let from = width * segment / SEGMENTS;
+                let to = (width * (segment + 1) / SEGMENTS).max(from + 1).min(width);
+                let mut total = 0u32;
+                for pixel in row[from * 4..to * 4].chunks_exact(4) {
+                    total += u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2]);
+                }
+                *slot = (total / (3 * (to - from) as u32)) as u8;
+            }
+            mark
+        })
+        .collect()
+}
+
+fn marks_alike(a: &Mark, b: &Mark) -> bool {
+    a.iter()
+        .zip(b.iter())
+        .all(|(x, y)| x.abs_diff(*y) <= SEGMENT_TOLERANCE)
+}
+
 impl Stitcher {
     pub fn new(first: RgbaImage) -> Result<Self> {
         if first.width() == 0 || first.height() == 0 {
@@ -126,8 +203,14 @@ impl Stitcher {
             rows,
             previous_hashes: hash_rows(&first),
             previous: first,
+            diagnosis: Diagnosis::Exact,
             footer_height: None,
         })
+    }
+
+    /// How the last frame was joined on, or why it was not.
+    pub fn diagnosis(&self) -> Diagnosis {
+        self.diagnosis
     }
 
     /// Rows of pinned content found along the bottom of the view.
@@ -173,6 +256,7 @@ impl Stitcher {
             // every later frame being compared against a position the page had
             // long since left: the capture stopped growing and never restarted.
             // Content was missed either way; this at least resumes.
+            self.diagnosis = self.explain(&frame, &hashes);
             self.adopt(frame, hashes);
             return Ok(Advance::Lost);
         };
@@ -186,8 +270,42 @@ impl Stitcher {
             self.rows.push(row_bytes(&frame, y).to_vec());
         }
 
+        self.diagnosis = Diagnosis::Exact;
         self.adopt(frame, hashes);
         Ok(Advance::Added(shift))
+    }
+
+    /// Why no offset was found, asked only once none was.
+    ///
+    /// Two questions, in order of how much they let us conclude. Are this
+    /// frame's rows present in the previous one *byte for byte*, just not at any
+    /// one offset? Then the capture is looking at a page that repeats, and no
+    /// amount of better matching will help - the offset is not in the pixels.
+    /// Failing that, are they present merely *recognisably*? Then the content is
+    /// there but is being drawn afresh rather than moved, and exact matching is
+    /// the wrong tool for this application. Neither: the region is not scrolling
+    /// at all, it is changing.
+    fn explain(&self, frame: &RgbaImage, hashes: &[u64]) -> Diagnosis {
+        let sampled = || (0..self.frame_height as usize).step_by(EXPLAIN_STRIDE);
+        let total = sampled().count();
+        let majority = |count: usize| count * 2 > total;
+
+        let known: std::collections::HashSet<u64> = self.previous_hashes.iter().copied().collect();
+        if majority(sampled().filter(|&y| known.contains(&hashes[y])).count()) {
+            return Diagnosis::Repeats;
+        }
+
+        let marks = mark_rows(frame);
+        let was = mark_rows(&self.previous);
+        let recognisable = sampled()
+            .filter(|&y| was.iter().any(|old| marks_alike(&marks[y], old)))
+            .count();
+
+        if majority(recognisable) {
+            Diagnosis::Redrawn
+        } else {
+            Diagnosis::Changed
+        }
     }
 
     /// The finished image, with any pinned footer written once at the foot of it.
@@ -680,6 +798,113 @@ mod tests {
 
         let stitched = stitcher.finish().unwrap();
         assert_same(&stitched, &window(&page, 0, (top - step) + frame_height, 0, 0));
+    }
+
+    /// A page carrying text on nearly every row, the way a mail list at reading
+    /// size does - as opposed to `document`, which is mostly blank.
+    fn dense(width: u32, height: u32) -> RgbaImage {
+        RgbaImage::from_fn(width, height, |x, y| {
+            let line = y % 16;
+            let ink = line < 11 && line != 5 && {
+                let word = (x / 7 + y / 16 * 3) % 11;
+                word != 0 && (x + y * 5) % 3 != 0
+            };
+            if ink {
+                image::Rgba([30, 30, 34, 255])
+            } else {
+                image::Rgba([252, 252, 250, 255])
+            }
+        })
+    }
+
+    /// The same frame, redrawn.
+    ///
+    /// An application that re-rasterises as it scrolls hands back the same
+    /// content with different bytes. What changes is the antialiasing: pixels
+    /// along each edge are resampled and can move a long way, while everything
+    /// either side of an edge is untouched. `nudge` stands for the frame number,
+    /// since the same row drawn in two frames comes out differently.
+    fn redrawn(frame: &RgbaImage, nudge: u8) -> RgbaImage {
+        let edge = |x: u32, y: u32| {
+            let here = frame.get_pixel(x, y)[0];
+            [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dy)| {
+                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                nx >= 0
+                    && ny >= 0
+                    && nx < frame.width() as i64
+                    && ny < frame.height() as i64
+                    && frame.get_pixel(nx as u32, ny as u32)[0].abs_diff(here) > 32
+            })
+        };
+
+        RgbaImage::from_fn(frame.width(), frame.height(), |x, y| {
+            let mut pixel = *frame.get_pixel(x, y);
+            if !edge(x, y) {
+                return pixel;
+            }
+            let by = 40 + nudge % 24;
+            for channel in 0..3 {
+                pixel[channel] = if (x + y + u32::from(nudge)) % 2 == 0 {
+                    pixel[channel].saturating_add(by)
+                } else {
+                    pixel[channel].saturating_sub(by)
+                };
+            }
+            pixel
+        })
+    }
+
+    /// An application that redraws as it scrolls has to be told apart from one
+    /// that repeats and from one that is not scrolling, because the three want
+    /// different things done about them and only the machine it fails on can
+    /// say which is happening.
+    #[test]
+    fn a_page_redrawn_as_it_scrolls_is_reported_as_redrawn() {
+        let page = dense(400, 2400);
+        let frame_height = 600;
+
+        let mut stitcher = Stitcher::new(redrawn(&window(&page, 0, frame_height, 0, 0), 0)).unwrap();
+        let advance = stitcher
+            .push(redrawn(&window(&page, 90, frame_height, 0, 0), 1))
+            .unwrap();
+
+        assert_eq!(advance, Advance::Lost, "exact matching cannot join a redrawn frame");
+        assert_eq!(stitcher.diagnosis(), Diagnosis::Redrawn);
+    }
+
+    /// A page of interchangeable rows has its rows all present byte for byte;
+    /// what it lacks is a single offset that fits them.
+    #[test]
+    fn a_page_of_identical_rows_is_reported_as_repeating() {
+        let page = list(80, 3000, 96);
+        let frame_height = 1200;
+
+        let mut stitcher = Stitcher::new(window(&page, 0, frame_height, 0, 0)).unwrap();
+        stitcher.push(window(&page, 150, frame_height, 0, 0)).unwrap();
+
+        assert_eq!(stitcher.diagnosis(), Diagnosis::Repeats);
+    }
+
+    /// A region whose content is changing on its own is neither of the above.
+    #[test]
+    fn a_region_that_is_not_scrolling_says_so() {
+        let page = ruler(60, 900);
+        let mut stitcher = Stitcher::new(window(&page, 0, 200, 0, 0)).unwrap();
+
+        let noise = RgbaImage::from_fn(60, 200, |x, y| {
+            image::Rgba([((x * 31 + y * 17) % 255) as u8, (y % 97) as u8, 12, 255])
+        });
+        assert_eq!(stitcher.push(noise).unwrap(), Advance::Lost);
+        assert_eq!(stitcher.diagnosis(), Diagnosis::Changed);
+    }
+
+    /// A frame that joins on cleanly reports nothing wrong.
+    #[test]
+    fn an_ordinary_scroll_is_diagnosed_as_exact() {
+        let page = ruler(40, 500);
+        let mut stitcher = Stitcher::new(window(&page, 0, 120, 0, 0)).unwrap();
+        stitcher.push(window(&page, 50, 120, 0, 0)).unwrap();
+        assert_eq!(stitcher.diagnosis(), Diagnosis::Exact);
     }
 
     /// The real sequence: the timer fires before the user has begun to scroll,

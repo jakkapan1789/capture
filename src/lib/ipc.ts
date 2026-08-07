@@ -150,7 +150,26 @@ export interface ScrollProgress {
   height: number;
   /** The frames no longer overlapped, so something was missed. */
   lost: boolean;
+  /** How this frame was joined on, or why it was not. */
+  reason: ScrollReason;
 }
+
+/**
+ * Why a frame joined on where it did, or why it did not.
+ *
+ * The three failures want completely different things done about them, and the
+ * only place the difference can be established is the machine and application
+ * it fails on - so it is reported rather than guessed at from here.
+ */
+export type ScrollReason =
+  /** Frames matched byte for byte, as a screen normally allows. */
+  | "exact"
+  /** Rows all present but no single offset fits: a page of identical rows. */
+  | "repeats"
+  /** Content recognisable but redrawn rather than moved, so nothing matches. */
+  | "redrawn"
+  /** The region is changing on its own rather than scrolling. */
+  | "changed";
 
 /** Open the region picker in scrolling mode. */
 export const openScrollOverlay = () => invoke<void>("open_scroll_overlay");
