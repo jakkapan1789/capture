@@ -14,7 +14,7 @@
 //!
 //! # What a real page does to this
 //!
-//! Two things break a naive version, and neither is the one you would guess.
+//! Three things break a naive version, and none is the one you would guess.
 //!
 //! **Rows that repeat carry no position.** A solid header, or the white space
 //! either side of a paragraph, is a run of identical rows - and a run of
@@ -30,6 +30,12 @@
 //! find any realistic scroll step, and every frame came back as a break. So
 //! nothing is measured up front. The extent of the scrolling area is read off
 //! the match itself: it is exactly as far down as the correspondence holds.
+//!
+//! **A page of rows all one height matches at every multiple of that height.**
+//! A mail list, a table, a file listing: the offset is genuinely ambiguous from
+//! the pixels alone, and the guard against picking one of them is only as good
+//! as the distance searched. Searching a different distance per band silently
+//! defeats it - see `pass`.
 
 use anyhow::{anyhow, Result};
 use image::RgbaImage;
@@ -281,25 +287,75 @@ impl Stitcher {
     ///   that cannot be screened out by looking at the band alone - which is why
     ///   the loop tries the next band rather than giving up on the frame.
     ///
-    /// The earliest usable band wins, because the band is looked for in the
-    /// previous frame *below* where it sits in this one: one taken near the foot
-    /// leaves almost no distance to search, and any longer scroll then reads as
-    /// a break.
-    ///
     /// An offset also has to be the *only* offset. A band that lines up twice
-    /// has found a page that repeats itself, and picking the first would be a
-    /// guess, so that band is abandoned too.
+    /// has found a page that repeats itself, and picking either would be a
+    /// guess, so that band decides nothing.
+    ///
+    /// That last rule is only as good as the distance searched, which is what
+    /// `pass` exists to keep honest - see there.
     fn find_shift(&self, frame: &RgbaImage, hashes: &[u64]) -> Option<(u32, u32)> {
         let band = MATCH_BAND.min(self.frame_height);
         if self.frame_height <= band {
             return None;
         }
+        let span = self.frame_height - band;
+
+        // Bands are taken from the top `last_at` rows and the rest of the frame
+        // is the distance searched, so the two trade off against each other. The
+        // early passes spend the frame on band positions, which is what catches
+        // a page that repeats; the last one spends all of it on reach, so a
+        // scroll of nearly a whole frame is still measurable. Reach only matters
+        // when the earlier passes found nothing to go on, so it comes last.
+        for last_at in [span / 4, span / 2, 0] {
+            if let Some(found) = self.pass(frame, hashes, band, last_at, span - last_at) {
+                return Some(found);
+            }
+        }
+
+        None
+    }
+
+    /// One sweep of band positions, every band searching the same distance.
+    ///
+    /// The equal distance is the point. The distance available to a band used to
+    /// be whatever was left below it, which quietly broke the "only offset" rule
+    /// on any page built out of rows of one height - a mail list, a table, a
+    /// file listing. Such a page matches at *every* multiple of the row pitch, so
+    /// a band near the top sees several offsets and rightly decides nothing; but
+    /// a band far enough down has room for only the smallest of them, calls it
+    /// unique, and it is wrong by construction - it is the true scroll modulo the
+    /// row pitch. Nothing reported this. The picture came out mis-joined and
+    /// short, with every frame claiming success.
+    ///
+    /// So one distance for the whole sweep, and the offsets the bands agree on
+    /// are intersected rather than taken from whichever band spoke first. A page
+    /// that really does repeat leaves more than one survivor and is reported as a
+    /// break, which is the honest answer: nothing in the pixels distinguishes the
+    /// offsets, so there is nothing to choose between them. A page whose rows
+    /// merely *look* alike - a real mail list, where every subject differs -
+    /// leaves exactly one, and is stitched correctly.
+    fn pass(
+        &self,
+        frame: &RgbaImage,
+        hashes: &[u64],
+        band: u32,
+        last_at: u32,
+        limit: u32,
+    ) -> Option<(u32, u32)> {
+        if limit == 0 {
+            return None;
+        }
 
         let row = |index: u32| index as usize;
 
+        // The band a surviving offset was first measured at. `scroll_end` needs a
+        // row known to be inside the scrolling area, and this is one.
+        let mut anchor = None;
+        let mut agreed: Vec<u32> = Vec::new();
+
         // Every third row: the band is far wider than the step, so this cannot
         // step over a usable stretch, and it keeps the scan cheap on a tall frame.
-        for at in (0..=(self.frame_height - band)).step_by(3) {
+        for at in (0..=last_at).step_by(3) {
             let pinned = (0..band).all(|r| hashes[row(at + r)] == self.previous_hashes[row(at + r)]);
             if pinned {
                 continue;
@@ -312,34 +368,46 @@ impl Stitcher {
                 continue;
             }
 
-            let max_shift = self.frame_height - band - at;
-            let mut found = None;
-            let mut ambiguous = false;
-            for shift in 1..=max_shift {
-                let lines_up = (0..band)
-                    .all(|r| self.previous_hashes[row(at + shift + r)] == hashes[row(at + r)]);
-                if lines_up {
-                    if found.is_some() {
-                        ambiguous = true;
-                        break;
-                    }
-                    found = Some(shift);
-                }
-            }
-            if ambiguous {
+            let matches: Vec<u32> = (1..=limit)
+                .filter(|&shift| {
+                    (0..band)
+                        .all(|r| self.previous_hashes[row(at + shift + r)] == hashes[row(at + r)])
+                })
+                .collect();
+
+            // A band that matches nowhere is the straddling case, and says
+            // nothing about the offset either way - intersecting it in would
+            // wipe out what the other bands do know.
+            if matches.is_empty() {
                 continue;
             }
 
-            // Hashes narrowed it to one offset; the bytes decide it.
-            if let Some(shift) = found {
-                let real = (0..band).all(|r| rows_equal(&self.previous, at + shift + r, frame, at + r));
-                if real {
-                    return Some((at, shift));
-                }
+            if anchor.is_none() {
+                anchor = Some(at);
+                agreed = matches;
+                continue;
+            }
+
+            agreed.retain(|shift| matches.contains(shift));
+            if agreed.is_empty() {
+                // Two bands of the same frame that cannot both be right. Whatever
+                // this frame is, it is not this frame scrolled.
+                return None;
+            }
+            if agreed.len() == 1 {
+                break;
             }
         }
 
-        None
+        let at = anchor?;
+        let [shift] = agreed[..] else {
+            return None;
+        };
+
+        // Hashes narrowed it to one offset; the bytes decide it.
+        (0..band)
+            .all(|r| rows_equal(&self.previous, at + shift + r, frame, at + r))
+            .then_some((at, shift))
     }
 }
 
@@ -541,6 +609,77 @@ mod tests {
             (top - step) + frame_height,
             "blank background stopped the stitching"
         );
+    }
+
+    /// A list of fixed-height rows, drawn the same way down the whole page.
+    ///
+    /// Neither `ruler` nor `document` has this shape: both vary as they go, so
+    /// neither can match at more than one offset, and between them they left the
+    /// case that actually matters - a mail list, a table, a file listing -
+    /// untested. `item` is the row pitch.
+    fn list(width: u32, height: u32, item: u32) -> RgbaImage {
+        RgbaImage::from_fn(width, height, |x, y| match y % item {
+            0 => image::Rgba([180, 180, 180, 255]),
+            n if n < 7 => image::Rgba([if x % 3 == 0 { 60 } else { 20 }, 30, 30, 255]),
+            _ => image::Rgba([250, 250, 250, 255]),
+        })
+    }
+
+    /// The same list, with something of its own on every row - the way a real
+    /// mail list has a different subject in each one.
+    fn list_with_distinct_items(width: u32, height: u32, item: u32) -> RgbaImage {
+        let mut page = list(width, height, item);
+        for y in (3..page.height()).step_by(item as usize) {
+            let n = (y / item) as u8;
+            for x in 10..(10 + u32::from(n % 40)).min(width) {
+                page.put_pixel(x, y, image::Rgba([n.wrapping_mul(37), 200, 90, 255]));
+            }
+        }
+        page
+    }
+
+    /// A page whose rows really are interchangeable cannot say how far it moved,
+    /// and must say so rather than pick the smallest offset that fits.
+    ///
+    /// This is the bug this pair of tests exists for: every frame came back
+    /// `Added`, every offset was the true scroll modulo the row pitch, and the
+    /// finished picture was mis-joined and about half the height it should have
+    /// been - with nothing anywhere reporting a problem.
+    #[test]
+    fn a_page_of_identical_rows_is_reported_rather_than_guessed_at() {
+        for &(frame_height, item, step) in &[(1200u32, 96u32, 150u32), (240, 32, 60)] {
+            let page = list(80, 3000, item);
+
+            let mut stitcher = Stitcher::new(window(&page, 0, frame_height, 0, 0)).unwrap();
+            let mut top = step;
+            while top + frame_height <= page.height() {
+                let advance = stitcher.push(window(&page, top, frame_height, 0, 0)).unwrap();
+                assert!(
+                    !matches!(advance, Advance::Added(n) if n != step),
+                    "item {item} step {step}: guessed a wrong offset {advance:?} at scroll {top}"
+                );
+                top += step;
+            }
+        }
+    }
+
+    /// The same list once its rows are told apart, which is what a real one is.
+    /// Here there *is* an answer in the pixels, and it has to be found.
+    #[test]
+    fn a_list_whose_rows_differ_is_stitched_in_full() {
+        let (frame_height, item, step) = (1200, 96, 150);
+        let page = list_with_distinct_items(80, 3000, item);
+
+        let mut stitcher = Stitcher::new(window(&page, 0, frame_height, 0, 0)).unwrap();
+        let mut top = step;
+        while top + frame_height <= page.height() {
+            let advance = stitcher.push(window(&page, top, frame_height, 0, 0)).unwrap();
+            assert_eq!(advance, Advance::Added(step), "at scroll {top}");
+            top += step;
+        }
+
+        let stitched = stitcher.finish().unwrap();
+        assert_same(&stitched, &window(&page, 0, (top - step) + frame_height, 0, 0));
     }
 
     /// The real sequence: the timer fires before the user has begun to scroll,
