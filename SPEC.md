@@ -63,6 +63,25 @@ use `xcap::Monitor::capture_region` — its arguments are logical points on macO
 physical pixels on Windows. Region capture is "grab the whole monitor, then crop
 with the `image` crate", which keeps one code path and one set of units.
 
+**Tauri's own geometry is not consistent either, and on macOS it does not even
+agree with itself.** tao reports the cursor as points × the *primary* display's
+scale, a monitor's position as points × *that* monitor's scale, looks monitors
+up by point against bounds in plain points, and converts `set_position` through
+the scale of whichever screen the window is on at that moment. On one display, or
+several with the same scale, every one of those happens to line up; with a 2×
+built-in display and a 1× external one they do not, and the picker cropped the
+built-in screen for a region dragged on the external one.
+
+So the region picker takes no geometry from Tauri on macOS. `cursor_logical`
+undoes tao's conversion exactly (dividing by the primary display's scale),
+`xcap` picks the monitor from that logical point and grabs it, and the picker
+window is placed at birth from *that frame's* logical bounds - one source for
+which screen, what it shows, and what gets cut. Windows keeps placing the window
+in physical pixels, which is what its window manager speaks. `capture_region`
+also refuses to crop a pending frame that does not contain the drag, and grabs
+the right monitor instead: a crop from the wrong frame clamps rather than fails,
+so without the check a wrong screen comes back with no error.
+
 The crop scale is derived empirically (`image.width() / logical_width`) rather than
 read from `scale_factor()`, so scaled display modes where the ratio isn't a clean
 2.0 still crop correctly.
@@ -151,6 +170,33 @@ So `show_region_overlay` grabs the monitor first and parks the frame in
 grabbing again. The race is removed instead of out-waited, and the selection now
 shows the screen as it was when you started, which is also what every other
 capture tool does.
+
+### The picker paints that frame instead of showing the live screen through it
+
+Cutting from a frame the picker could not show made the two disagree. On Windows
+the overlay taking focus closes any open context or Start menu, so capturing one
+meant dragging over a screen where the menu had already vanished and then
+getting a result that contained it — right answer, unusable aim.
+
+So the frame is PNG-encoded when the overlay opens (`AppState::pending_frame_png`),
+read once by the picker over `read_pending_frame`, and drawn as its backdrop.
+The scrims dim *that*, and the selection rectangle shows exactly the pixels the
+crop will take. Both buffers are released together by `drop_pending_frame` when
+the selection ends, in whichever way it ends.
+
+The window is **not** held back until that image has been painted. Creating it
+hidden and letting the frontend reveal it once the frame was decoded — the same
+reveal the main window does — was tried, and the picker then never appeared at
+all: the webview boots and runs (it asks for the frame) but the reveal never
+completes in a window that has never been on screen, and even a Rust-side
+`show()` a second and a half later left `is_visible()` false. The hotkey did
+nothing, which is a far worse failure than the flicker it was avoiding.
+
+So the window is shown at creation, as it always was, and the frame lands a
+moment later *under* the scrim that already covers the whole screen — dimmed
+grey first, then the frozen shot, never a clear view of the live desktop. What
+the main window can do at startup, this window cannot; the difference is not
+worth a second attempt.
 
 ## Plugin calls are gated, and the gate is checked
 
@@ -423,6 +469,12 @@ cut from, which is free to prune it. So pasting a piece elsewhere re-homes it:
 the pixels travel on the clipboard and are written as a new file under the
 receiving capture. Sharing the original would break the copy as soon as the
 source capture dropped its own.
+
+**Pasting outside the app.** The in-app clipboard holds live objects, which no
+other application can read. So Copy also flattens the selected objects - only
+those, over transparency, at native resolution - onto the system clipboard as a
+PNG (`rasterizeObjects`). Pasting back in here still takes the live objects,
+which win over the system clipboard.
 
 Rasterising uses the same two precautions as `exportBlob`: hide the overlay
 layer, and clear the selection through `flushSync` first - an arrow's endpoint
@@ -761,13 +813,55 @@ Tests never touch the real trash. `remove_files` permanently deletes under
 `#[cfg(test)]`, so the suite stays hermetic and needs no trash to exist; an
 `#[ignore]`d test exercises the actual crate against the real Trash on demand.
 
-## Storage is named after the product, not the identifier
+## The library lives in the pictures directory, named after the product
 
-Tauri's `app_data_dir()` is `<data dir>/<bundle identifier>`, which put the
-author's name into a path users see in their own file manager. `storage_root()`
-uses `<data dir>/<product name>` instead, and moves an existing library across
-the first time it runs — only ever when the destination is absent, so it can
-never overwrite anything.
+`storage_root()` is `<pictures>/Screenshots/<product name>`. Captures are the
+user's own pictures and belong where they keep pictures — a screenshot in
+`<data dir>` is one they have to be told the path of. Windows already saves
+Win+PrintScreen shots in `Pictures\Screenshots`, so the app's folder sits beside
+them rather than inventing a location.
+
+Named after the product, not the identifier: Tauri's `app_data_dir()` is
+`<data dir>/<bundle identifier>`, which put the author's name into a path users
+see in their own file manager. The settings file stays inside the same root, so
+there is one path to migrate and one path for About to show.
+
+An existing library is moved across the first time it runs, and only ever when
+the destination is absent, so it can never overwrite anything. The candidates are
+tried newest first: `<data dir>/<product name>` (where it lived until this),
+`app_data_dir()`, then the previous product names and identifiers.
+
+`move_library` renames when it can and stages a copy when it cannot. A rename is
+enough only while both ends share a volume, which every earlier location did; the
+Pictures known folder can be redirected to another drive on Windows, and a
+failed rename there would leave the whole history where the app no longer looks.
+The copy lands in a `.incoming` sibling and is swapped in only once complete, so
+a copy that dies halfway leaves the original untouched and the destination
+absent — retried next launch rather than half-adopted.
+
+### The captures folder can be changed, and nothing moves
+
+That default is `default_storage_root()`. Settings can point captures somewhere
+else (`Settings::capture_folder`), and `storage_root()` is whichever is in effect.
+Changing it moves nothing: captures already taken stay in their folder, and
+choosing that folder again brings them back into the history. Picking the
+default folder by hand stores `None`, the same as "Use default".
+
+`settings.json` always stays in the **default** folder. It is the file that says
+which folder was chosen, so it cannot live in that folder, and keeping it put
+means switching to an empty folder keeps the hotkey and every other preference.
+It also cannot go back to the application-data directory: that is one of the old
+locations the migration moves wholesale, so a settings file there would bring the
+directory along on any launch where the default folder is missing.
+
+Switching while a capture is open has an ordering problem. The editor's last
+save goes out as it unmounts, and it must reach the folder the capture lives in.
+So the app closes the editor through `flushSync`, yields a tick for the unmount
+to send that save, and only then calls `set_capture_folder`. Synchronous commands
+run in the order they arrive, so the save lands first. As a backstop, thumbnail
+and cut-out writes refuse a capture that is not in the current folder
+(`storage::has_item`), so a late write cannot leave stray files in the new one.
+`save_annotations` already refuses, because it loads the capture first.
 
 ## Window creation must not happen on the main thread
 

@@ -52,6 +52,10 @@ export interface SettingsView {
   autoCopyToClipboard: boolean;
   /** Days of history kept, or null when captures are kept forever. */
   keepDays: number | null;
+  /** The folder captures are kept in right now. */
+  captureFolder: string;
+  /** Whether that is the default library folder rather than one the user chose. */
+  captureFolderIsDefault: boolean;
 }
 
 /**
@@ -112,6 +116,15 @@ export const setCaptureHotkey = (hotkeyAccelerator: string | null) =>
 export const updatePreferences = (patch: PreferencesPatch) =>
   invoke<SettingsView>("update_preferences", { patch });
 
+/**
+ * Keep new captures in `folder`, or in the default folder for null.
+ *
+ * Nothing is moved: captures already taken stay in the folder they were taken
+ * in, and choosing that folder again brings them back.
+ */
+export const setCaptureFolder = (folder: string | null) =>
+  invoke<SettingsView>("set_capture_folder", { folder });
+
 export interface RecognizedLine {
   text: string;
   /** 0-1, as reported by the OS engine. Low-confidence lines are already gone. */
@@ -132,6 +145,21 @@ export const screenPermissionGranted = () =>
   invoke<boolean>("screen_permission_granted");
 export const openRegionOverlay = () => invoke<void>("open_region_overlay");
 export const closeRegionOverlay = () => invoke<void>("close_region_overlay");
+
+/**
+ * The screen as it was when the picker opened, for the picker to paint.
+ *
+ * The region is cut from this frame, not from the live screen, so painting it is
+ * what makes the selection show what the capture will contain. On Windows they
+ * genuinely differ: the overlay taking focus closes any open menu, so a picker
+ * you can see through shows a menu that has already vanished from the screen but
+ * is still in the frame.
+ */
+export async function readPendingFrame(): Promise<Blob> {
+  const data = await invoke<ArrayBuffer | number[]>("read_pending_frame");
+  const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data);
+  return new Blob([bytes], { type: imageMime(bytes) });
+}
 
 /** `region` is in logical pixels relative to the calling window. */
 export const captureRegion = (region: Region) =>

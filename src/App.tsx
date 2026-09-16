@@ -6,6 +6,7 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 
 /**
  * The editor is loaded on demand, and with it Konva.
@@ -41,6 +42,7 @@ import {
   enhanceCapture,
   getSettings,
   readCaptureImage,
+  setCaptureFolder,
   type CaptureMeta,
   type SettingsView,
 } from "./lib/ipc";
@@ -202,6 +204,37 @@ function CaptureApp() {
     // filter above, or a delete in flight would read as the end of the history.
     setReachedEnd(page.items.length < limitRef.current);
   }, []);
+
+  /**
+   * Point new captures at another folder, and show that folder's history.
+   *
+   * The open capture is closed first, and given a moment to finish closing: its
+   * last save goes out as the editor unmounts, and it has to reach the backend
+   * while the old folder - the one the capture is actually in - is still current.
+   */
+  const changeCaptureFolder = useCallback(
+    async (folder: string | null) => {
+      flushSync(() => {
+        setOpen(null);
+        setPendingId(null);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      const view = await setCaptureFolder(folder);
+      setSettings(view);
+      // Ids are only unique within a folder, and the cache is keyed by id.
+      imageCacheRef.current.clear();
+      setLimit(PAGE_SIZE);
+      await refresh();
+      flash(
+        view.captureFolderIsDefault
+          ? "Saving captures to the default folder"
+          : "Captures folder changed",
+      );
+      return view;
+    },
+    [refresh, flash],
+  );
 
   const showMore = useCallback(() => {
     setLimit((current) => current + PAGE_SIZE);
@@ -598,6 +631,7 @@ function CaptureApp() {
         <SettingsDialog
           onClose={() => setSettingsOpen(false)}
           onSettingsChange={setSettings}
+          onCaptureFolderChange={changeCaptureFolder}
           onShowAbout={() => {
             setSettingsOpen(false);
             setAbout("from-settings");

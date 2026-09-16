@@ -11,7 +11,7 @@
  */
 
 import Konva from "konva";
-import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { writeImage, writeText } from "@tauri-apps/plugin-clipboard-manager";
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
@@ -812,6 +812,85 @@ export default function Editor({
     [selectedIds, setSelectedIds, viewport.x, viewport.y],
   );
 
+  /**
+   * Flatten just the given objects, on a transparent background.
+   *
+   * What Copy hands to other applications. The in-app clipboard carries live
+   * objects, which nothing outside this app can read - so without this a cut
+   * copied here pasted fine back into a capture and as nothing anywhere else.
+   *
+   * Only the objects themselves, not the picture behind them: that is what was
+   * selected, and for a cut-out it is exactly the piece. Each node draws itself
+   * into the same rectangle, in stacking order, so overlapping objects composite
+   * the way they look on the canvas. The same precautions as `rasterizeRegion`
+   * keep the selection chrome and the marching ants out of the pixels.
+   */
+  const rasterizeObjects = useCallback(
+    (ids: string[]): HTMLCanvasElement | null => {
+      const stage = stageRef.current;
+      const layer = contentLayerRef.current;
+      if (!stage || !layer) return null;
+
+      const wanted = new Set(ids);
+      const previousSelection = selectedIds;
+      flushSync(() => setSelectedIds([]));
+
+      try {
+        return withoutCutChrome(stage, () => {
+          const nodes = annotations
+            .filter((annotation) => wanted.has(annotation.id))
+            .map((annotation) => layer.findOne(`#${annotation.id}`))
+            .filter((node): node is Konva.Node => Boolean(node?.isVisible()));
+          if (nodes.length === 0) return null;
+
+          // Bounds in image pixels, widened to whole pixels so a stroke or an
+          // arrow head is never clipped by a fraction. A cut-out is already on
+          // whole pixels, so it comes out at exactly its own size.
+          let left = Infinity;
+          let top = Infinity;
+          let right = -Infinity;
+          let bottom = -Infinity;
+          for (const node of nodes) {
+            const box = node.getClientRect({ relativeTo: layer });
+            left = Math.min(left, box.x);
+            top = Math.min(top, box.y);
+            right = Math.max(right, box.x + box.width);
+            bottom = Math.max(bottom, box.y + box.height);
+          }
+          left = Math.floor(left);
+          top = Math.floor(top);
+          const width = Math.ceil(right) - left;
+          const height = Math.ceil(bottom) - top;
+          if (width <= 0 || height <= 0) return null;
+
+          // Konva wants absolute stage coordinates, which the layer's viewport
+          // offset and the fit-to-window scale sit between; `pixelRatio` undoes
+          // the scale so the copy is at the capture's native resolution.
+          const scale = stage.scaleX() || 1;
+          const region = {
+            x: (left + layer.x()) * scale,
+            y: (top + layer.y()) * scale,
+            width: width * scale,
+            height: height * scale,
+            pixelRatio: 1 / scale,
+          };
+          if (nodes.length === 1) return nodes[0].toCanvas(region);
+
+          const canvas = document.createElement("canvas");
+          canvas.width = width;
+          canvas.height = height;
+          const context = canvas.getContext("2d");
+          if (!context) return null;
+          for (const node of nodes) context.drawImage(node.toCanvas(region), 0, 0);
+          return canvas;
+        });
+      } finally {
+        setSelectedIds(previousSelection);
+      }
+    },
+    [annotations, selectedIds, setSelectedIds],
+  );
+
   /* ---------- object clipboard ---------- */
 
 
@@ -849,9 +928,35 @@ export default function Editor({
       });
 
       onClipboardChange({ annotations: copies, images });
-      onNotify(items.length > 1 ? `Copied ${items.length} objects` : "Copied");
+      const copied = items.length > 1 ? `Copied ${items.length} objects` : "Copied";
+      onNotify(copied);
+
+      // The same objects as a picture on the system clipboard, so they paste
+      // into other applications too. Pasting back in here still takes the live
+      // objects above, which win over the system clipboard. Rasterised now,
+      // while the objects are still on screen as they were copied.
+      const canvas = rasterizeObjects(items.map((item) => item.id));
+      if (!canvas) return;
+      canvas.toBlob((blob) => {
+        if (!blob) return;
+        void blob
+          .arrayBuffer()
+          .then((buffer) => writeImage(new Uint8Array(buffer)))
+          .catch((error) => {
+            console.error("could not copy objects to the system clipboard", error);
+            onNotify(`${copied} - but not for other apps: ${error}`);
+          });
+      }, "image/png");
     },
-    [annotations, externalImages, pieceImages, meta.id, onClipboardChange, onNotify],
+    [
+      annotations,
+      externalImages,
+      pieceImages,
+      meta.id,
+      onClipboardChange,
+      onNotify,
+      rasterizeObjects,
+    ],
   );
 
   /**

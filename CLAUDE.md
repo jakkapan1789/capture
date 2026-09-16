@@ -97,12 +97,24 @@ headless harness stubs `invoke`, so neither notices. `npm run build` runs
 `scripts/check-capabilities.mjs`, which cross-references the frontend's imports
 against the granted list — adding a new plugin call means adding it to that map.
 
-**Renaming the app moves the user's library.** `storage_root()` is
-`<data dir>/<product name>`, so changing `productName` — or the identifier, which
-`app_data_dir()` is named after — points the app at a folder that has never
-existed. Every name and identifier the app has shipped under has to stay in
+**Renaming the app moves the user's library.** `default_storage_root()` is
+`<pictures>/Screenshots/<product name>`, so changing `productName` points the app
+at a folder that has never existed — as does changing the identifier, which
+`app_data_dir()` is named after and which the migration still looks under. Every
+name and identifier the app has shipped under has to stay in
 `PREVIOUS_PRODUCT_NAMES` / `PREVIOUS_IDENTIFIERS` in `commands.rs`, newest first,
-or an existing user's whole history silently disappears.
+or an existing user's whole history silently disappears. `<data dir>/<product
+name>`, where the library lived until it moved into the pictures directory, is
+one of those previous locations and must stay in the list too.
+
+`settings.json` lives in the *default* library folder even when the user has
+chosen another captures folder - it holds that choice, so it cannot sit inside the
+chosen folder. Resolve it through `default_storage_root()`, never `storage_root()`.
+
+The move across is `move_library`, which falls back to a staged copy when a
+rename fails: the pictures directory can be on another drive, and that failure
+mode did not exist while every location was under the same application-data
+directory.
 
 **Adding a dependency is a licence obligation.** Almost everything here is MIT or
 Apache-2.0, and both only grant their permissions on the condition that their

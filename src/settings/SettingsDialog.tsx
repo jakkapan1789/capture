@@ -10,6 +10,7 @@ import {
   type PreferencesPatch,
   type SettingsView,
 } from "../lib/ipc";
+import { open } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import Select from "../components/Select";
 import Toggle from "../components/Toggle";
@@ -38,16 +39,26 @@ interface Props {
    * without polling for it. Auto-copy is read on the capture path.
    */
   onSettingsChange?: (settings: SettingsView) => void;
+  /**
+   * Switch the captures folder. The app does it rather than this dialog, because
+   * the open capture has to be closed first - its last save belongs in the
+   * folder it came from - and the history has to be reloaded from the new one.
+   */
+  onCaptureFolderChange: (folder: string | null) => Promise<SettingsView>;
 }
 
-export default function SettingsDialog({ onClose, onShowAbout, onSettingsChange }: Props) {
+export default function SettingsDialog({
+  onClose,
+  onShowAbout,
+  onSettingsChange,
+  onCaptureFolderChange,
+}: Props) {
   const [settings, setSettings] = useState<SettingsView | null>(null);
   /**
-   * Runtime facts, for the storage path.
+   * Runtime facts - which platform, so the retention hint can name its trash.
    *
-   * Where captures are kept is a settings question, not part of the app's
-   * identity - which is why it moved off the About screen. It is still read from
-   * `app_info`, the one place that knows the resolved path.
+   * The captures folder used to be read from here too. It is a setting now, so it
+   * arrives with the settings view instead and changes along with it.
    */
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [recording, setRecording] = useState(false);
@@ -69,7 +80,9 @@ export default function SettingsDialog({ onClose, onShowAbout, onSettingsChange 
    * even though neither is touched by that request. Naming which group is
    * busy lets each control disable only for the operation that concerns it.
    */
-  const [busy, setBusy] = useState<"hotkey" | "preference" | null>(null);
+  const [busy, setBusy] = useState<"hotkey" | "preference" | "folder" | null>(null);
+  /** Kept apart from `error`, which is shown beside the shortcut. */
+  const [folderError, setFolderError] = useState<string | null>(null);
 
   /**
    * Record a settings view, in the one place every read and write funnels
@@ -111,6 +124,38 @@ export default function SettingsDialog({ onClose, onShowAbout, onSettingsChange 
     },
     [applyView],
   );
+
+  const changeFolder = useCallback(
+    async (folder: string | null) => {
+      setBusy("folder");
+      setFolderError(null);
+      try {
+        applyView(await onCaptureFolderChange(folder));
+      } catch (cause) {
+        setFolderError(String(cause));
+      } finally {
+        setBusy(null);
+      }
+    },
+    [applyView, onCaptureFolderChange],
+  );
+
+  const chooseFolder = useCallback(async () => {
+    let picked: string | null;
+    try {
+      picked = await open({
+        directory: true,
+        defaultPath: settings?.captureFolder,
+        title: "Choose where to keep captures",
+      });
+    } catch (cause) {
+      setFolderError(String(cause));
+      return;
+    }
+    // Cancelled, or the same folder again: nothing to do.
+    if (!picked || picked === settings?.captureFolder) return;
+    await changeFolder(picked);
+  }, [changeFolder, settings?.captureFolder]);
 
   const commit = useCallback(async (accelerator: string | null) => {
     setBusy("hotkey");
@@ -379,20 +424,50 @@ export default function SettingsDialog({ onClose, onShowAbout, onSettingsChange 
           <div className="setting">
             <div className="setting-text">
               <strong>Captures folder</strong>
-              <span className="setting-path" title={info?.storageDir}>
-                {info?.storageDir ?? "..."}
+              <span className="setting-path" title={settings?.captureFolder}>
+                {settings?.captureFolder ?? "..."}
+              </span>
+              <span>
+                New captures are saved here. Changing it moves nothing - captures
+                already taken stay in their folder and come back if you choose it
+                again.
               </span>
             </div>
 
             <button
               type="button"
               className="btn"
-              disabled={!info}
-              onClick={() => info && void revealItemInDir(info.storageDir)}
+              disabled={!settings}
+              onClick={() => settings && void revealItemInDir(settings.captureFolder)}
               title="Open this folder in the file manager"
             >
               <FolderIcon size={15} />
               Show
+            </button>
+          </div>
+
+          {folderError ? (
+            <div className="setting-message">
+              <p className="setting-error">{folderError}</p>
+            </div>
+          ) : null}
+
+          <div className="setting-actions">
+            <button
+              type="button"
+              className="btn"
+              disabled={busy === "folder" || !settings || settings.captureFolderIsDefault}
+              onClick={() => void changeFolder(null)}
+            >
+              Use default
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy === "folder" || !settings}
+              onClick={() => void chooseFolder()}
+            >
+              Change...
             </button>
           </div>
         </section>

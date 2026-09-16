@@ -1546,6 +1546,20 @@ button {
   cursor: crosshair;
 }
 
+/* The screen as it was when the picker opened, painted rather than shown
+   through. `fill` and not `contain`: the image is this monitor at its own pixel
+   density, so it covers the window exactly and any letterboxing would mean a
+   mismatch worth seeing rather than hiding. */
+.overlay-frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  pointer-events: none;
+  -webkit-user-drag: none;
+}
+
 /* Focused on mount so Escape is heard, but it is the whole screen - a focus ring
    around it would be nonsense. */
 .overlay:focus,

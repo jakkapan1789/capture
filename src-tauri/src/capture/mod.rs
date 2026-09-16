@@ -70,6 +70,32 @@ pub struct Capture {
     pub origin: (f64, f64),
 }
 
+impl Capture {
+    /// The area the image covers, in logical virtual-desktop pixels.
+    pub fn logical_bounds(&self) -> LogicalRegion {
+        let scale = self.scale_factor as f64;
+        LogicalRegion {
+            x: self.origin.0,
+            y: self.origin.1,
+            width: self.image.width() as f64 / scale,
+            height: self.image.height() as f64 / scale,
+        }
+    }
+
+    /// Whether `region` belongs to this frame, judged the same way a drag is
+    /// assigned to a monitor: by its centre.
+    ///
+    /// A frame of the wrong monitor does not fail to crop - `crop` clamps, so it
+    /// cuts whatever of that monitor happens to overlap the coordinates, and the
+    /// result is a picture of a different screen. This is the check that stops
+    /// that from passing silently.
+    pub fn contains(&self, region: LogicalRegion) -> bool {
+        let bounds = self.logical_bounds();
+        let (x, y) = region.center();
+        x >= bounds.x && x < bounds.x + bounds.width && y >= bounds.y && y < bounds.y + bounds.height
+    }
+}
+
 /// Crop an already-captured frame.
 ///
 /// Split out from grabbing so a region can be cut from a frame taken *before*
@@ -128,4 +154,44 @@ pub trait ScreenCapture: Send + Sync {
 
 pub fn create_capture() -> Box<dyn ScreenCapture> {
     Box::new(xcap_impl::XcapCapture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(origin: (f64, f64), width: u32, height: u32, scale: f32) -> Capture {
+        Capture {
+            image: RgbaImage::new(width, height),
+            scale_factor: scale,
+            origin,
+        }
+    }
+
+    fn region(x: f64, y: f64) -> LogicalRegion {
+        LogicalRegion { x, y, width: 100.0, height: 50.0 }
+    }
+
+    /// A 2x built-in display at the origin and a 1x external display to its
+    /// right: the arrangement where the picker used to crop the wrong screen.
+    #[test]
+    fn frame_contains_only_regions_on_its_own_monitor() {
+        let built_in = frame((0.0, 0.0), 3024, 1964, 2.0);
+        let external = frame((1512.0, 0.0), 1920, 1080, 1.0);
+
+        let on_external = region(1800.0, 300.0);
+        assert!(external.contains(on_external));
+        assert!(!built_in.contains(on_external));
+
+        let on_built_in = region(200.0, 300.0);
+        assert!(built_in.contains(on_built_in));
+        assert!(!external.contains(on_built_in));
+    }
+
+    #[test]
+    fn frame_bounds_are_logical() {
+        let bounds = frame((-1920.0, -200.0), 3840, 2160, 2.0).logical_bounds();
+        assert_eq!((bounds.x, bounds.y), (-1920.0, -200.0));
+        assert_eq!((bounds.width, bounds.height), (1920.0, 1080.0));
+    }
 }

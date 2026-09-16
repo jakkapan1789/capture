@@ -4,6 +4,16 @@
  * Runs in its own transparent, borderless, always-on-top window. It reports the
  * drag in CSS pixels relative to this window; Rust adds the window's own origin to
  * get virtual-desktop coordinates, because only Rust knows where the window sits.
+ *
+ * What it draws is a *frozen* screenshot, taken before this window existed, not
+ * the live screen showing through. That frame is the one the capture is cut
+ * from, so drawing it is the only way the selection can show what the result
+ * will contain - and on Windows the two really do differ, because opening this
+ * window takes focus and closes whatever menu the user was capturing.
+ *
+ * The window appears first and the frame fills in behind the scrim a moment
+ * later. It must not be the other way round: held back until the image was
+ * painted, the picker never appeared at all.
  */
 
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -15,6 +25,7 @@ import {
   captureRegion,
   closeRegionOverlay,
   finishScrollCapture,
+  readPendingFrame,
   type Region,
 } from "../lib/ipc";
 import ScrollCaptureBar from "./ScrollCaptureBar";
@@ -71,6 +82,8 @@ export default function RegionOverlay() {
   const [scrolling, setScrolling] = useState(false);
 
   const overlayRef = useRef<HTMLDivElement>(null);
+  /** Object URL of the frozen screen, once it has arrived. */
+  const [frame, setFrame] = useState<string | null>(null);
 
   const cancel = useCallback(() => {
     // A scrolling capture owns backend state and has taken the main window's
@@ -78,6 +91,36 @@ export default function RegionOverlay() {
     // drop the half-built image and give the main window back.
     if (SCROLLING) void cancelScrollCapture();
     else void closeRegionOverlay();
+  }, []);
+
+  // Fetch the frozen screen and paint it as soon as it arrives.
+  //
+  // Nothing waits for it: this window is already on screen, under the scrim that
+  // covers everything until a drag starts, so the frame lands *under* the
+  // dimming rather than replacing a view of the live desktop. Holding the window
+  // back until the image had been decoded is what this did first, and the
+  // picker then never appeared at all - see `AppState::pending_frame_png`.
+  useEffect(() => {
+    let cancelled = false;
+    let url: string | null = null;
+
+    void (async () => {
+      try {
+        const png = await readPendingFrame();
+        if (cancelled) return;
+        url = URL.createObjectURL(png);
+        setFrame(url);
+      } catch (error) {
+        // A see-through picker is a worse picker, not a broken one: the drag
+        // and the capture behind it work either way.
+        console.error("could not read the frozen screen", error);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (url) URL.revokeObjectURL(url);
+    };
   }, []);
 
   // Make sure keystrokes reach us. The window must hold keyboard focus and a
@@ -163,6 +206,12 @@ export default function RegionOverlay() {
       onPointerMove={onPointerMove}
       onPointerUp={() => void onPointerUp()}
     >
+      {/* The screen as the capture will see it. Sized to the window rather than
+          to its own pixels: the frame is physical pixels of this monitor and the
+          window is that monitor, so `fill` maps it back one CSS pixel per
+          logical pixel with no aspect change to make. */}
+      {frame ? <img className="overlay-frame" src={frame} alt="" draggable={false} /> : null}
+
       {/* Four panels around the selection rather than one dimmed layer with a
           hole punched in it - no compositing tricks, no seams. */}
       {region ? (

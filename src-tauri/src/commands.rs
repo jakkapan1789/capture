@@ -2,7 +2,7 @@
 //!
 //! Rust does capture, files and history. It never touches an annotation.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -101,6 +101,28 @@ pub struct AppState {
     /// compositor to finish hiding the overlay is guesswork; this removes the
     /// race instead of trying to out-wait it.
     pub pending_frame: Mutex<Option<crate::capture::Capture>>,
+    /// That same frame, PNG-encoded, for the picker to paint.
+    ///
+    /// The picker draws this instead of letting the live screen show through a
+    /// transparent window, so what you drag over is the screen the crop will
+    /// actually come from. On Windows the two are not the same picture: opening
+    /// the overlay takes focus, which closes any open context or Start menu, so
+    /// a live picker shows a menu that has already gone while the frame behind
+    /// it still has one. The result was right and the selection was a guess.
+    ///
+    /// Encoded once, when the overlay opens, rather than on request: the picker
+    /// asks for it as its first act, so the encode is paid inside the delay
+    /// before the picker appears either way - and doing it here means it is not
+    /// repeated if the picker ever asks twice.
+    ///
+    /// The picker is *not* held back until this has been painted. Building the
+    /// window hidden and having the frontend reveal it once the image was
+    /// decoded is what this looked like first, and the window never came back:
+    /// the webview boots and runs - it asked for this frame - but the reveal
+    /// never completes in a window that has never been on screen, so the hotkey
+    /// did nothing at all. It shows immediately and the frame lands a moment
+    /// later, under the scrim that is already covering the screen.
+    pub pending_frame_png: Mutex<Option<Vec<u8>>>,
     /// Whether opening the region overlay hid the main window.
     ///
     /// A region capture from the toolbar has the app's own window in front, so
@@ -123,6 +145,10 @@ pub struct SettingsView {
     pub auto_copy_to_clipboard: bool,
     /// Days of history kept, or `None` when captures are kept forever.
     pub keep_days: Option<u32>,
+    /// The folder captures are kept in right now.
+    pub capture_folder: String,
+    /// Whether that is the default library folder rather than one the user chose.
+    pub capture_folder_is_default: bool,
 }
 
 /// `anyhow` errors do not implement `Serialize`, and the frontend only ever shows
@@ -178,13 +204,33 @@ const PREVIOUS_PRODUCT_NAMES: &[&str] = &["FITS Capture", "Capture"];
 /// user is indistinguishable from every capture having been deleted.
 const PREVIOUS_IDENTIFIERS: &[&str] = &["com.fits.capture", "com.jakkapanpakeerat.capture"];
 
-/// Where everything this app owns lives.
+/// Folder inside the pictures directory that the library sits in.
 ///
-/// Named after the product rather than the bundle identifier: Tauri's
-/// `app_data_dir()` returns a folder named after the identifier, which put the
-/// author's name in a path users see. `<data dir>/Crab` is what someone
-/// browsing their own files would expect to find.
-fn storage_root<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
+/// Windows already saves Win+PrintScreen shots in `Pictures\Screenshots`, so
+/// this puts the app's captures beside the ones the OS takes rather than in a
+/// folder of its own invention. macOS has no such convention; matching Windows
+/// keeps one path to describe.
+const SCREENSHOTS_DIR: &str = "Screenshots";
+
+/// Where everything this app owns lives: `<pictures>/Screenshots/<product name>`.
+///
+/// Captures are the user's own pictures, so they belong where the user keeps
+/// pictures - somewhere reachable without being told a path. It was
+/// `<data dir>/<product name>` before, which is where an application's private
+/// state belongs and where a screenshot is effectively invisible.
+///
+/// Named after the product rather than the bundle identifier, wherever it sits:
+/// Tauri's `app_data_dir()` returns a folder named after the identifier, which
+/// put the author's name in a path users see.
+///
+/// The settings file lives here too, and stays here when the user points captures
+/// at a folder of their own - see `settings_path`. It could as easily have stayed
+/// behind in the application-data directory, but that directory is one of the
+/// old locations the migration below moves wholesale, and a settings file sitting
+/// in it would drag it across on every fresh install.
+///
+/// This is the *default*. Where captures actually go is `storage_root`.
+fn default_storage_root<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     let name = app
         .config()
         .product_name
@@ -195,26 +241,35 @@ fn storage_root<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
         .path()
         .data_dir()
         .map_err(|e| format!("could not resolve the data directory: {e}"))?;
-    let root = data_dir.join(name);
+
+    // No pictures directory is not a reason to have nowhere to save: fall back
+    // to where the library used to live, which also means such a machine simply
+    // never migrates and keeps working.
+    let root = match app.path().picture_dir() {
+        Ok(pictures) => pictures.join(SCREENSHOTS_DIR).join(&name),
+        Err(error) => {
+            eprintln!("no pictures directory ({error}); keeping the library in the data directory");
+            data_dir.join(&name)
+        }
+    };
 
     // Move an existing library over the first time, rather than appearing to
     // have lost everything. Only ever when the new location is still absent, so
     // this can never overwrite anything.
     //
-    // Three kinds of old location are looked for: the identifier-named folder
-    // Tauri hands out by default, the folder named after a product name this app
-    // used to have, and the folder named after an identifier it used to have.
-    // The last two are what a rename needs - without them, changing the product
-    // name or the identifier silently points the app at an empty directory.
+    // Four kinds of old location are looked for: the product-named folder in the
+    // application-data directory that this app used until the library moved into
+    // the pictures directory, the identifier-named folder Tauri hands out by
+    // default, a folder named after a product name this app used to have, and one
+    // named after an identifier it used to have. The last two are what a rename
+    // needs - without them, changing the product name or the identifier silently
+    // points the app at an empty directory.
     //
     // Newest candidate first, because the loop stops at the first one it finds:
-    // the product-name folders came after the identifier-named ones, so a
-    // library in both places should be picked up from the more recent.
+    // a library in more than one place should be picked up from the most recent.
     if !root.exists() {
-        let previous_locations = app
-            .path()
-            .app_data_dir()
-            .into_iter()
+        let previous_locations = std::iter::once(data_dir.join(&name))
+            .chain(app.path().app_data_dir())
             .chain(PREVIOUS_PRODUCT_NAMES.iter().map(|name| data_dir.join(name)))
             .chain(PREVIOUS_IDENTIFIERS.iter().map(|id| data_dir.join(id)));
 
@@ -222,7 +277,13 @@ fn storage_root<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
             if !previous.exists() || previous == root {
                 continue;
             }
-            if let Err(error) = std::fs::rename(&previous, &root) {
+            // The destination's parent has to exist before anything can be moved
+            // into it, and `<pictures>/Screenshots` need not - macOS has no such
+            // folder by default.
+            if let Some(parent) = root.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(error) = move_library(&previous, &root) {
                 eprintln!(
                     "could not move {} to {}: {error}",
                     previous.display(),
@@ -237,6 +298,84 @@ fn storage_root<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     }
 
     Ok(root)
+}
+
+/// Move a library wholesale, across filesystems if it has to be.
+///
+/// A rename was the whole job while every location this app has used lived under
+/// the same application-data directory. The pictures directory is not
+/// necessarily on that volume: Windows lets the Pictures known folder be
+/// redirected to another drive, and a rename across drives fails outright -
+/// which would leave the user's entire history sitting where the app no longer
+/// looks, indistinguishable from having lost it.
+///
+/// So the copy path stages into a sibling directory and only swaps that into
+/// place once every file has arrived. A copy that dies halfway leaves the
+/// original untouched and the destination still absent, so the next launch tries
+/// again rather than adopting half a library. The original is removed only after
+/// the swap, and a failure to remove it costs disk space rather than data.
+fn move_library(from: &Path, to: &Path) -> std::io::Result<()> {
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+
+    let mut staging = to.as_os_str().to_owned();
+    staging.push(".incoming");
+    let staging = PathBuf::from(staging);
+
+    // Left over from a copy that died: it is a partial copy of this same
+    // library, so there is nothing in it worth keeping.
+    let _ = std::fs::remove_dir_all(&staging);
+
+    if let Err(error) = copy_dir(from, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+
+    std::fs::rename(&staging, to)?;
+    let _ = std::fs::remove_dir_all(from);
+    Ok(())
+}
+
+/// Copy a directory tree, creating what it needs as it goes.
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Where captures are kept right now: the folder the user chose, or the default.
+fn storage_root<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
+    let chosen = app
+        .state::<AppState>()
+        .settings
+        .lock()
+        .map_err(|e| e.to_string())?
+        .capture_folder
+        .clone();
+    resolve_storage_root(app, chosen)
+}
+
+/// `storage_root` for a settings value already in hand.
+///
+/// Split out for the callers that hold the settings lock themselves: taking it
+/// again from inside would deadlock, since `std::sync::Mutex` is not reentrant.
+fn resolve_storage_root<R: Runtime>(
+    app: &AppHandle<R>,
+    chosen: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    match chosen {
+        Some(folder) => Ok(folder),
+        None => default_storage_root(app),
+    }
 }
 
 fn gallery_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
@@ -286,35 +425,35 @@ fn show_overlay<R: Runtime>(app: &AppHandle<R>, scrolling: bool) -> Result<(), S
         return Ok(());
     }
 
-    // Ask Tauri (not xcap) for the geometry here: we need physical pixels in the
-    // window manager's own coordinate space, which is exactly what it reports.
-    let cursor = app.cursor_position().map_err(|e| e.to_string())?;
-    let monitor = app
-        .monitor_from_point(cursor.x, cursor.y)
-        .map_err(|e| e.to_string())?
-        .or_else(|| app.primary_monitor().ok().flatten())
-        .ok_or_else(|| "no monitor available for the overlay".to_string())?;
-
-    let position = *monitor.position();
-    let size = *monitor.size();
-
     // Take our own window out of shot before grabbing. Triggered from the
     // toolbar the app is in front, so the frame - which the selected region is
     // cut from - would otherwise contain it.
     hide_main_for_region(app);
 
-    // Grab the screen *now*, while nothing of ours is covering it.
-    let scale = monitor.scale_factor();
-    let cursor_logical = (cursor.x / scale, cursor.y / scale);
-    let frame = to_string_err(
-        app.state::<AppState>()
-            .capture
-            .capture_monitor_at(cursor_logical),
-    )?;
-    *app.state::<AppState>()
-        .pending_frame
-        .lock()
-        .map_err(|e| e.to_string())? = Some(frame);
+    // Grab the monitor under the cursor *now*, while nothing of ours is
+    // covering it. Everything below - which monitor, where the picker goes -
+    // is decided by this one frame, so the picker cannot end up on one screen
+    // painting and cropping another.
+    let cursor = cursor_logical(app)?;
+    let frame = to_string_err(app.state::<AppState>().capture.capture_monitor_at(cursor))?;
+    let bounds = frame.logical_bounds();
+
+    // Encode it for the picker to paint - see `AppState::pending_frame_png`.
+    // A failure here costs the frozen backdrop, not the capture: the overlay
+    // falls back to being transparent, which is what it was before.
+    let png = match crate::storage::encode_png(&frame.image) {
+        Ok(png) => Some(png),
+        Err(error) => {
+            eprintln!("could not encode the frame for the picker: {error:#}");
+            None
+        }
+    };
+
+    {
+        let state = app.state::<AppState>();
+        *state.pending_frame.lock().map_err(|e| e.to_string())? = Some(frame);
+        *state.pending_frame_png.lock().map_err(|e| e.to_string())? = png;
+    }
 
 
     // Set before any of the app's own scripts run, which is what makes it safe
@@ -330,8 +469,9 @@ fn show_overlay<R: Runtime>(app: &AppHandle<R>, scrolling: bool) -> Result<(), S
     let window = WebviewWindowBuilder::new(app, OVERLAY_LABEL, WebviewUrl::App("index.html".into()))
         .initialization_script(&mode_script)
         .title("Select a region")
-        .position(position.x as f64, position.y as f64)
-        .inner_size(size.width as f64, size.height as f64)
+        // Logical, which is what the frame's bounds are. See below for Windows.
+        .position(bounds.x, bounds.y)
+        .inner_size(bounds.width, bounds.height)
         .decorations(false)
         .transparent(true)
         .always_on_top(true)
@@ -342,12 +482,24 @@ fn show_overlay<R: Runtime>(app: &AppHandle<R>, scrolling: bool) -> Result<(), S
         .build()
         .map_err(|e| e.to_string())?;
 
-    // `.position()`/`.inner_size()` on the builder are logical; we were handed
-    // physical values, so set them again explicitly now that the window exists.
-    window
-        .set_position(position)
-        .and_then(|_| window.set_size(size))
-        .map_err(|e| e.to_string())?;
+    // Windows converts the builder's logical values through a scale factor that
+    // need not be the target monitor's, so it is placed again in the window
+    // manager's own physical pixels once it exists.
+    //
+    // Not on macOS, where it can move the picker off the screen it belongs on:
+    // tao reports a monitor's position as its logical origin times *that
+    // monitor's* scale, but `set_position` divides by the scale of whichever
+    // screen the window is on right now. With a 2x and a 1x display those
+    // disagree. The builder's logical placement is already exact there.
+    #[cfg(not(target_os = "macos"))]
+    {
+        // TODO(windows): verify on a mixed-DPI multi-monitor setup.
+        let monitor = monitor_under_cursor(app)?;
+        window
+            .set_position(*monitor.position())
+            .and_then(|_| window.set_size(*monitor.size()))
+            .map_err(|e| e.to_string())?;
+    }
 
     // Grab keyboard focus explicitly, and last. A transparent, borderless
     // overlay does not reliably take focus on Windows from `.focused(true)`
@@ -358,6 +510,70 @@ fn show_overlay<R: Runtime>(app: &AppHandle<R>, scrolling: bool) -> Result<(), S
     focus_webview(&window);
 
     Ok(())
+}
+
+/// The cursor in logical virtual-desktop coordinates, the space `xcap`'s monitor
+/// geometry is normalised to - so the monitor it picks is the one the cursor is
+/// actually on.
+///
+/// Tauri hands the position back as "physical", but what that means depends on
+/// the platform. On macOS tao reads it in points and multiplies by the *primary*
+/// display's scale factor, whichever display the cursor is on. Dividing by the
+/// scale of the monitor under the cursor, as this once did, is only the same
+/// thing when both have one scale: with a 2x built-in display and a 1x external
+/// one it produced a point on no monitor at all, `xcap` fell back to the primary
+/// display, and a region dragged on the external screen came back as a piece of
+/// the built-in one.
+fn cursor_logical<R: Runtime>(app: &AppHandle<R>) -> Result<(f64, f64), String> {
+    let cursor = app.cursor_position().map_err(|e| e.to_string())?;
+
+    #[cfg(target_os = "macos")]
+    let scale = app
+        .primary_monitor()
+        .map_err(|e| e.to_string())?
+        .map(|monitor| monitor.scale_factor())
+        .unwrap_or(1.0);
+
+    // Windows reports true physical pixels, which belong to the monitor they
+    // fall on.
+    #[cfg(not(target_os = "macos"))]
+    let scale = monitor_under_cursor(app)?.scale_factor();
+
+    Ok((cursor.x / scale, cursor.y / scale))
+}
+
+/// The monitor under the cursor, as the window manager describes it.
+///
+/// Windows only: the lookup takes physical pixels there, which is what the cursor
+/// comes back in. On macOS tao compares the point against display bounds in
+/// points instead, so the same call finds the wrong display - or none.
+#[cfg(not(target_os = "macos"))]
+fn monitor_under_cursor<R: Runtime>(app: &AppHandle<R>) -> Result<tauri::Monitor, String> {
+    let cursor = app.cursor_position().map_err(|e| e.to_string())?;
+    app.monitor_from_point(cursor.x, cursor.y)
+        .map_err(|e| e.to_string())?
+        .or_else(|| app.primary_monitor().ok().flatten())
+        .ok_or_else(|| "no monitor available for the overlay".to_string())
+}
+
+/// The frozen screen the picker paints, as PNG bytes.
+///
+/// Cloned rather than taken: the picker may ask more than once - a remount, a
+/// reload - and a second ask returning nothing would leave it transparent for
+/// no reason. The buffer is dropped when the selection ends.
+#[tauri::command]
+pub async fn read_pending_frame<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<tauri::ipc::Response, String> {
+    let png = app
+        .state::<AppState>()
+        .pending_frame_png
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or_else(|| "no frame was taken for this selection".to_string())?;
+
+    Ok(tauri::ipc::Response::new(png))
 }
 
 /// Must stay `async`.
@@ -384,9 +600,7 @@ pub async fn close_region_overlay<R: Runtime>(
     restore_main_for_region(&app);
     // Drop the frame; keeping it would waste a screen-sized buffer until the
     // next capture, and it would be stale by then anyway.
-    if let Ok(mut pending) = state.pending_frame.lock() {
-        *pending = None;
-    }
+    drop_pending_frame(&state);
     Ok(())
 }
 
@@ -427,10 +641,29 @@ pub async fn capture_region<R: Runtime>(
         .lock()
         .map_err(|e| e.to_string())?
         .take();
+    // The picker is gone, so its backdrop is dead weight from here on.
+    if let Ok(mut png) = state.pending_frame_png.lock() {
+        *png = None;
+    }
 
     let result = match frame {
-        Some(frame) => crate::capture::crop(&frame, virtual_region),
-        None => state.capture.capture_region(virtual_region),
+        Some(frame) if frame.contains(virtual_region) => crate::capture::crop(&frame, virtual_region),
+        other => {
+            // A frame of a different monitor would still crop - clamped to
+            // whatever of it overlaps - and hand back a picture of the wrong
+            // screen without any error. Grab the monitor the drag is really on
+            // instead, once the picker has actually left the screen.
+            if let Some(frame) = other {
+                let bounds = frame.logical_bounds();
+                eprintln!(
+                    "region {virtual_region:?} is not on the frame taken for the picker \
+                     ({bounds:?}); capturing its own monitor instead"
+                );
+            }
+            drain_main_thread(&app).await;
+            tokio::time::sleep(COMPOSITOR_SETTLE).await;
+            state.capture.capture_region(virtual_region)
+        }
     };
 
     let capture = to_string_err(result)?;
@@ -474,6 +707,20 @@ fn hide_main_for_region<R: Runtime>(app: &AppHandle<R>) {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         drain_main_thread_blocking(app);
         std::thread::sleep(COMPOSITOR_SETTLE);
+    }
+}
+
+/// Let go of the screen the picker was working from.
+///
+/// Two buffers, and both are screen-sized: the raw frame the crop is cut from
+/// and the PNG the picker painted. They are only ever useful while a selection
+/// is on screen, so they are released together the moment one stops being.
+fn drop_pending_frame(state: &AppState) {
+    if let Ok(mut frame) = state.pending_frame.lock() {
+        *frame = None;
+    }
+    if let Ok(mut png) = state.pending_frame_png.lock() {
+        *png = None;
     }
 }
 
@@ -773,6 +1020,11 @@ pub async fn begin_scroll_capture<R: Runtime>(
         ));
     }
 
+    // From here the window is a controls bar, not a picker, so the frozen screen
+    // behind it has no reader left - and a scrolling capture can run for a long
+    // time to be holding two screen-sized buffers through.
+    drop_pending_frame(&app.state::<AppState>());
+
     // The picker filled the screen a moment ago; grabbing before the compositor
     // has finished shrinking it would put the dimming in the first frame, and
     // the first frame is the one every later offset is measured against.
@@ -954,6 +1206,9 @@ pub fn save_capture_piece<R: Runtime>(
     png: Vec<u8>,
 ) -> Result<(), String> {
     let dir = gallery_dir(&app)?;
+    if !storage::has_item(&dir, &id) {
+        return Err(format!("capture {id} is not in the captures folder"));
+    }
     to_string_err(storage::write_piece(&dir, &id, &piece_id, &png))
 }
 
@@ -971,6 +1226,9 @@ pub fn save_capture_thumbnail<R: Runtime>(
     jpeg: Vec<u8>,
 ) -> Result<(), String> {
     let dir = gallery_dir(&app)?;
+    if !storage::has_item(&dir, &id) {
+        return Err(format!("capture {id} is not in the captures folder"));
+    }
     to_string_err(storage::write_thumb(&dir, &id, &jpeg))
 }
 
@@ -1215,7 +1473,7 @@ pub struct AppInfo {
     pub tauri_version: String,
     pub os: String,
     pub arch: String,
-    /// Where captures and settings live, so the user can go and find them.
+    /// Where captures are kept right now, so the user can go and find them.
     pub storage_dir: String,
 }
 
@@ -1261,12 +1519,23 @@ pub fn third_party_notices<R: Runtime>(_app: AppHandle<R>) -> Result<String, Str
 
 /* ---------- settings ---------- */
 
+/// Always in the default library folder, never the chosen captures folder.
+///
+/// The file is what remembers which folder was chosen, so it cannot live inside
+/// that folder: reading it would first need the answer it holds. It also means
+/// switching to an empty folder keeps the hotkey and every other preference.
 pub fn settings_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
-    Ok(storage_root(app)?.join("settings.json"))
+    Ok(default_storage_root(app)?.join("settings.json"))
 }
 
 fn view<R: Runtime>(app: &AppHandle<R>, settings: &Settings) -> SettingsView {
+    let capture_folder = resolve_storage_root(app, settings.capture_folder.clone())
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
     SettingsView {
+        capture_folder,
+        capture_folder_is_default: settings.capture_folder.is_none(),
         hotkey_registered: settings
             .capture_region_hotkey
             .as_deref()
@@ -1363,4 +1632,203 @@ pub fn set_capture_hotkey<R: Runtime>(
     to_string_err(settings::save(&path, &settings))?;
 
     Ok(view(&app, &settings))
+}
+
+/// Keep new captures in `folder`, or in the default library folder for `None`.
+///
+/// Nothing is moved: captures already taken stay where they are, and choosing
+/// their folder again brings them back into the history.
+///
+/// Synchronous on purpose. The frontend closes the open capture just before
+/// calling this, and that close sends a final `save_annotations`; synchronous
+/// commands run in the order they arrive, so that save lands in the folder the
+/// capture actually lives in rather than racing the switch.
+#[tauri::command]
+pub fn set_capture_folder<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    folder: Option<String>,
+) -> Result<SettingsView, String> {
+    let chosen = match folder {
+        None => None,
+        Some(folder) => {
+            let path = PathBuf::from(&folder);
+            check_capture_folder(&path)?;
+            // Picking the default folder by hand is the same as resetting: store
+            // nothing, so the choice keeps following the default if it moves.
+            if default_storage_root(&app).ok().as_deref() == Some(path.as_path()) {
+                None
+            } else {
+                Some(path)
+            }
+        }
+    };
+
+    let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
+    let previous = settings.capture_folder.clone();
+    settings.capture_folder = chosen;
+
+    // A folder that reverts on the next launch would scatter captures across two
+    // places without the user knowing, so a failed write undoes the change.
+    if let Err(error) = settings::save(&settings_path(&app)?, &settings) {
+        settings.capture_folder = previous;
+        return Err(format!("{error:#}"));
+    }
+
+    Ok(view(&app, &settings))
+}
+
+/// Refuse a folder that captures could not actually be written to.
+///
+/// Checked when it is chosen rather than discovered at the next capture, where
+/// the failure would arrive long after anyone remembers changing the setting.
+fn check_capture_folder(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err(format!("{} is not an absolute path", path.display()));
+    }
+    std::fs::create_dir_all(path)
+        .map_err(|e| format!("could not use {}: {e}", path.display()))?;
+
+    let probe = path.join(format!(".crab-write-test-{}", storage::now_millis()));
+    std::fs::write(&probe, b"")
+        .map_err(|e| format!("{} is not writable: {e}", path.display()))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_capture_folder_must_be_absolute_and_writable() {
+        let dir = scratch("folder-check");
+        let nested = dir.join("new").join("captures");
+        assert!(check_capture_folder(&nested).is_ok(), "a missing folder is created");
+        assert!(nested.is_dir());
+        assert_eq!(
+            std::fs::read_dir(&nested).unwrap().count(),
+            0,
+            "the write probe is cleaned up"
+        );
+
+        assert!(check_capture_folder(Path::new("relative/folder")).is_err());
+
+        // A file where the folder should be cannot hold captures.
+        let file = dir.join("not-a-folder");
+        std::fs::write(&file, b"").unwrap();
+        assert!(check_capture_folder(&file).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A scratch directory of this test's own.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("crab-move-{name}-{}", storage::now_millis()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A library with a capture, its sidecars and a nested directory in it.
+    fn library_at(root: &Path) {
+        std::fs::create_dir_all(root.join("gallery")).unwrap();
+        std::fs::write(root.join("settings.json"), b"{}").unwrap();
+        std::fs::write(root.join("gallery/cap-1.png"), b"png").unwrap();
+        std::fs::write(root.join("gallery/cap-1.json"), b"[]").unwrap();
+    }
+
+    fn library_is_intact(root: &Path) {
+        assert_eq!(std::fs::read(root.join("settings.json")).unwrap(), b"{}");
+        assert_eq!(std::fs::read(root.join("gallery/cap-1.png")).unwrap(), b"png");
+        assert_eq!(std::fs::read(root.join("gallery/cap-1.json")).unwrap(), b"[]");
+    }
+
+    /// The ordinary case: same volume, so a rename does it in one step.
+    #[test]
+    fn a_library_moves_with_its_subdirectories() {
+        let dir = scratch("rename");
+        let from = dir.join("old");
+        let to = dir.join("new");
+        library_at(&from);
+
+        move_library(&from, &to).unwrap();
+
+        library_is_intact(&to);
+        assert!(!from.exists(), "the old location should be gone, not copied");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a redirected Pictures folder on another drive gets: a rename cannot
+    /// do it, so every file has to be copied and the original then let go of.
+    ///
+    /// `copy_dir` is called directly because a cross-volume rename cannot be
+    /// provoked portably - this pins the half of `move_library` that is not the
+    /// rename, which is the half that has never run on the author's machine.
+    #[test]
+    fn copying_a_library_reproduces_the_whole_tree() {
+        let dir = scratch("copy");
+        let from = dir.join("old");
+        let to = dir.join("new");
+        library_at(&from);
+
+        copy_dir(&from, &to).unwrap();
+
+        library_is_intact(&to);
+        library_is_intact(&from);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A move that cannot happen must leave nothing behind that a later launch
+    /// would mistake for the library having arrived.
+    #[test]
+    fn a_failed_move_leaves_nothing_half_adopted() {
+        let dir = scratch("failed");
+        let to = dir.join("new");
+
+        assert!(move_library(&dir.join("not-a-library"), &to).is_err());
+        assert!(!to.exists(), "a failed move must not leave a destination");
+        assert!(
+            !dir.join("new.incoming").exists(),
+            "the staging directory must not survive the copy that failed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A copy that cannot finish must report it rather than quietly delivering a
+    /// library with a capture missing - the original is then still what the user
+    /// has, and `move_library` clears the partial copy and keeps it.
+    ///
+    /// `copy_dir` directly, again: two paths in one temp directory are on one
+    /// volume, so `move_library` renames and never reaches its copy path here.
+    /// Unix-only because an unreadable file is the one portable-ish way to make
+    /// a copy fail; nothing about the code under test is platform-specific.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_cannot_read_a_file_fails_rather_than_losing_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch("partial");
+        let from = dir.join("old");
+        library_at(&from);
+
+        let unreadable = from.join("gallery/cap-1.png");
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Running as root would read it anyway and the test would prove nothing.
+        if std::fs::read(&unreadable).is_ok() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        assert!(copy_dir(&from, &dir.join("new")).is_err());
+        assert_eq!(std::fs::read(from.join("gallery/cap-1.json")).unwrap(), b"[]");
+        assert!(unreadable.exists(), "the original must still be there to retry");
+
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

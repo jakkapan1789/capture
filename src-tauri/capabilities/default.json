@@ -37,6 +37,7 @@
     },
     "opener:allow-reveal-item-in-dir",
     "dialog:allow-save",
+    "dialog:allow-open",
     "fs:allow-write-file",
     {
       "identifier": "fs:scope",

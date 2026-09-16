@@ -37,6 +37,7 @@ pub fn run() {
             settings: Mutex::new(settings::Settings::default()),
             scroll: Mutex::new(None),
             pending_frame: Mutex::new(None),
+            pending_frame_png: Mutex::new(None),
             hid_main_for_region: std::sync::atomic::AtomicBool::new(false),
         })
         .setup(|app| {
@@ -115,6 +116,7 @@ pub fn run() {
             commands::list_monitors,
             commands::open_region_overlay,
             commands::close_region_overlay,
+            commands::read_pending_frame,
             commands::capture_region,
             commands::capture_monitor,
             commands::open_scroll_overlay,
@@ -143,6 +145,7 @@ pub fn run() {
             commands::third_party_notices,
             commands::get_settings,
             commands::set_capture_hotkey,
+            commands::set_capture_folder,
             commands::update_preferences,
         ])
         .run(tauri::generate_context!())

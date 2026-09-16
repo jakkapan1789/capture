@@ -14,7 +14,7 @@
 //!
 //! # What a real page does to this
 //!
-//! Three things break a naive version, and none is the one you would guess.
+//! Four things break a naive version, and none is the one you would guess.
 //!
 //! **Rows that repeat carry no position.** A solid header, or the white space
 //! either side of a paragraph, is a run of identical rows - and a run of
@@ -30,6 +30,13 @@
 //! find any realistic scroll step, and every frame came back as a break. So
 //! nothing is measured up front. The extent of the scrolling area is read off
 //! the match itself: it is exactly as far down as the correspondence holds.
+//!
+//! **The foot of the scrolling area moves about.** Where the scrolling content
+//! stops is read off the match, and that reading is only as steady as the page
+//! is: a picture finishing loading low in the view shortens it for one frame.
+//! Cutting each frame at its own reading duplicates a band of rows and loses the
+//! same number further down. The boundary has to be reconciled against the one
+//! the previous frame was cut at - see `take_new_rows`.
 //!
 //! **A page of rows all one height matches at every multiple of that height.**
 //! A mail list, a table, a file listing: the offset is genuinely ambiguous from
@@ -98,7 +105,9 @@ pub enum Diagnosis {
 pub enum Advance {
     /// The picture had not moved since the last frame, so nothing was added.
     Unchanged,
-    /// This many new rows were appended.
+    /// The picture moved this far. That is what the frame added too, except on
+    /// a frame where the foot of the scrolling area moved as well - see
+    /// `take_new_rows`.
     Added(u32),
     /// No overlap could be found: the view jumped by more than a frame, and
     /// whatever lies between the two is content nobody captured.
@@ -116,12 +125,14 @@ pub struct Stitcher {
     previous_hashes: Vec<u64>,
     /// What the last frame did, and why.
     diagnosis: Diagnosis,
-    /// Rows of pinned content along the bottom, once a match has revealed them.
+    /// Where the scrolling area ends in a frame - the boundary every frame is
+    /// cut at, and the one thing the collected rows are contiguous *because* of.
     ///
-    /// Held back rather than appended, so a status bar or sticky footer is
-    /// written once at the foot of the finished image instead of every time the
-    /// page moves.
-    footer_height: Option<u32>,
+    /// Anything below it is pinned to the foot of the view, held back rather
+    /// than appended so a status bar is written once at the end of the finished
+    /// image instead of every time the page moves. It starts at the full frame
+    /// height, since nothing is known to be pinned until a match has shown it.
+    cut: u32,
 }
 
 fn row_bytes(image: &RgbaImage, y: u32) -> &[u8] {
@@ -202,9 +213,9 @@ impl Stitcher {
             frame_height: first.height(),
             rows,
             previous_hashes: hash_rows(&first),
-            previous: first,
             diagnosis: Diagnosis::Exact,
-            footer_height: None,
+            cut: first.height(),
+            previous: first,
         })
     }
 
@@ -219,12 +230,12 @@ impl Stitcher {
     /// nothing pinned down there.
     #[cfg(test)]
     fn detected_footer(&self) -> u32 {
-        self.footer_height.unwrap_or(0)
+        self.frame_height - self.cut
     }
 
     /// Height of the image built so far, including any held-back footer.
     pub fn height(&self) -> u32 {
-        self.rows.len() as u32 + self.footer_height.unwrap_or(0)
+        self.rows.len() as u32 + (self.frame_height - self.cut)
     }
 
     /// Offer the next frame.
@@ -262,13 +273,7 @@ impl Stitcher {
         };
 
         let scroll_end = self.scroll_end(&hashes, at, shift);
-        self.hold_back_footer(scroll_end);
-
-        // The new content is the bottom `shift` rows of the scrolling area -
-        // everything above it having already arrived in an earlier frame.
-        for y in (scroll_end - shift)..scroll_end {
-            self.rows.push(row_bytes(&frame, y).to_vec());
-        }
+        self.take_new_rows(&frame, scroll_end, shift);
 
         self.diagnosis = Diagnosis::Exact;
         self.adopt(frame, hashes);
@@ -311,11 +316,10 @@ impl Stitcher {
     /// The finished image, with any pinned footer written once at the foot of it.
     pub fn finish(mut self) -> Result<RgbaImage> {
         // Taken from the last frame rather than the first: a footer that shows
-        // a position or a count should read as it did when the capture ended.
-        if let Some(footer) = self.footer_height {
-            for y in (self.frame_height - footer)..self.frame_height {
-                self.rows.push(row_bytes(&self.previous, y).to_vec());
-            }
+        // a position or a count should read as it did when the capture ended,
+        // and the rows below the cut carry straight on from the collected ones.
+        for y in self.cut..self.frame_height {
+            self.rows.push(row_bytes(&self.previous, y).to_vec());
         }
 
         let height = self.rows.len() as u32;
@@ -372,19 +376,43 @@ impl Stitcher {
         }
     }
 
-    /// Trim the trailing pinned rows off the collected image, once.
+    /// Append what this frame added, and move the cut to where it now is.
     ///
-    /// They arrived with the first frame, before there was any way to know they
-    /// were pinned. `finish` puts them back at the end.
-    fn hold_back_footer(&mut self, scroll_end: u32) {
-        if self.footer_height.is_some() {
-            return;
+    /// The collected rows run contiguously only while every frame is cut at the
+    /// same place, and `scroll_end` is a *measurement* - it moves whenever
+    /// something near the foot of the view draws itself. A picture finishing
+    /// loading, a row lighting up, a toast sliding in: any of them shortens the
+    /// correspondence, and appending the bottom `shift` rows of a boundary that
+    /// has moved up re-appends rows already collected. That is where the
+    /// duplicated bands came from, each one paid for by the same number of rows
+    /// going missing further down - every frame reporting success throughout.
+    ///
+    /// So the new boundary is applied to the previous frame as well as this one.
+    /// Rows the last frame contributed below it were not scrolling content after
+    /// all and are dropped; the frame is then read from wherever the collected
+    /// rows now end, which is `shift` above whichever cut is the higher up. A
+    /// boundary that moves back down is the same reconciliation in reverse, and
+    /// hands back the rows the shorter cut had passed over.
+    fn take_new_rows(&mut self, frame: &RgbaImage, scroll_end: u32, shift: u32) {
+        // The boundary moved up: rows the last frame contributed below it were
+        // not scrolling content after all.
+        let stranded = self.cut.saturating_sub(scroll_end).min(self.rows.len() as u32);
+        self.rows.truncate(self.rows.len() - stranded as usize);
+
+        // The boundary moved down, by further than the page has since moved:
+        // rows the old cut passed over are content after all, and this frame has
+        // already carried them off its top. They are taken from the frame that
+        // still holds them, which is the only place left that does.
+        for y in self.cut..shift.min(scroll_end) {
+            self.rows.push(row_bytes(&self.previous, y).to_vec());
         }
-        let footer = self.frame_height - scroll_end;
-        self.footer_height = Some(footer);
-        if footer > 0 {
-            self.rows.truncate(self.rows.len() - footer as usize);
+
+        // Whatever of this frame the collected rows do not already reach.
+        for y in self.cut.min(scroll_end).saturating_sub(shift)..scroll_end {
+            self.rows.push(row_bytes(frame, y).to_vec());
         }
+
+        self.cut = scroll_end;
     }
 
     /// How far the picture scrolled, and the band of rows that showed it.
@@ -1031,6 +1059,123 @@ mod tests {
         let page = ruler(40, 300);
         let mut stitcher = Stitcher::new(window(&page, 0, 120, 0, 0)).unwrap();
         assert!(stitcher.push(window(&page, 10, 90, 0, 0)).is_err());
+    }
+
+    /// Something drawing itself low in the view must not shift where the frame
+    /// is cut, because everything collected so far was cut at the old place.
+    ///
+    /// This is lazy loading, which every long page does: a picture arrives in
+    /// the last part of the view a moment after the rows around it. The
+    /// correspondence with the previous frame stops where the picture starts,
+    /// and reading that as the top of a pinned footer cut the frame short. The
+    /// rows between the two boundaries went in twice and the rows that should
+    /// have followed them never went in at all - a duplicated band and a jump,
+    /// with every frame reporting `Added` and the finished image coming out the
+    /// height it should be.
+    #[test]
+    fn a_patch_drawn_low_in_the_view_does_not_duplicate_a_band() {
+        let page = ruler(40, 600);
+        let (frame_height, step, patch) = (150u32, 30u32, 20u32);
+
+        // The picture lands in the frame where it loads and stays put on the
+        // page afterwards, which is what makes it a one-frame disturbance.
+        let loads_at = 3;
+        let mut painted = page.clone();
+
+        let mut stitcher = Stitcher::new(window(&painted, 0, frame_height, 0, 0)).unwrap();
+        let mut top = step;
+        let mut n = 1;
+        while top + frame_height <= page.height() {
+            if n == loads_at {
+                let bottom = top + frame_height - step;
+                for y in (bottom - patch)..bottom {
+                    for x in 0..painted.width() {
+                        painted.put_pixel(x, y, image::Rgba([7, 7, 7, 255]));
+                    }
+                }
+            }
+            stitcher.push(window(&painted, top, frame_height, 0, 0)).unwrap();
+            top += step;
+            n += 1;
+        }
+
+        let stitched = stitcher.finish().unwrap();
+        assert_same(&stitched, &window(&painted, 0, (top - step) + frame_height, 0, 0));
+    }
+
+    /// A footer that only appears once the page starts moving is the same
+    /// reconciliation the other way round: the rows it covers were collected
+    /// before there was anything to say they were not content.
+    #[test]
+    fn a_footer_that_appears_after_the_first_frames_is_still_written_once() {
+        let page = ruler(40, 500);
+        let (frame_height, sticky, step) = (120u32, 25u32, 30u32);
+        let footer = image::Rgba([200u8, 0, 200, 255]);
+
+        let mut stitcher = Stitcher::new(window(&page, 0, frame_height, 0, 0)).unwrap();
+        let mut top = step;
+        let mut n = 1;
+        while top + frame_height <= page.height() {
+            let showing = if n >= 2 { sticky } else { 0 };
+            stitcher
+                .push(window(&page, top, frame_height, 0, showing))
+                .unwrap();
+            top += step;
+            n += 1;
+        }
+
+        let stitched = stitcher.finish().unwrap();
+        let is_footer = |y: u32| (0..stitched.width()).all(|x| *stitched.get_pixel(x, y) == footer);
+        for y in 0..stitched.height() - sticky {
+            assert!(!is_footer(y), "footer band left in the picture at row {y}");
+        }
+        for y in (stitched.height() - sticky)..stitched.height() {
+            assert!(is_footer(y), "footer missing from the end, row {y}");
+        }
+    }
+
+    /// A scroll longer than the boundary the last frame was cut at.
+    ///
+    /// Reachable once a disturbance low in the view has shortened the cut: the
+    /// belief is stale, the page then moves further than it, and the rows in
+    /// between are in neither the collected image nor this frame. Getting the
+    /// arithmetic wrong here is a subtraction below zero, which is a panic in a
+    /// debug build and a range of billions of rows in a release one.
+    #[test]
+    fn a_scroll_longer_than_the_last_cut_is_survivable() {
+        let page = ruler(40, 900);
+        let frame_height = 150u32;
+
+        let mut stitcher = Stitcher::new(window(&page, 0, frame_height, 0, 0)).unwrap();
+
+        // A short step, with something drawn over everything below row 30 -
+        // which is what shortens the cut.
+        let mut disturbed = window(&page, 10, frame_height, 0, 0);
+        for y in 30..(frame_height - 10) {
+            for x in 0..disturbed.width() {
+                disturbed.put_pixel(x, y, image::Rgba([7, 7, 7, 255]));
+            }
+        }
+        stitcher.push(disturbed).unwrap();
+
+        // Now steps longer than the cut that left behind. The first of them has
+        // nothing to match against and says so; the point is what the one after
+        // it does with a cut that no longer means anything.
+        assert_eq!(
+            stitcher.push(window(&page, 70, frame_height, 0, 0)).unwrap(),
+            Advance::Lost
+        );
+        let last = window(&page, 130, frame_height, 0, 0);
+        assert_eq!(stitcher.push(last.clone()).unwrap(), Advance::Added(60));
+
+        let stitched = stitcher.finish().unwrap();
+        for y in 0..frame_height {
+            assert_eq!(
+                row_bytes(&stitched, stitched.height() - frame_height + y),
+                row_bytes(&last, y),
+                "row {y} of the last frame is not where the picture ends"
+            );
+        }
     }
 }
 

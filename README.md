@@ -96,7 +96,8 @@ git push --follow-tags
 Each Windows release carries two things: the `.msi` installer, and
 `Crab-<version>-x64.exe` for machines where installing is not an option — the
 whole app in one file, run from wherever it is put, no admin rights. Both keep
-captures in `%APPDATA%\Crab`, so they share one library. The portable build is
+captures in `%USERPROFILE%\Pictures\Screenshots\Crab` unless another folder is
+chosen in Settings, so they share one library. The portable build is
 why the licence notices are `include_str!`'d into the binary rather than shipped
 beside it: a single file people copy on its own has to carry them.
 

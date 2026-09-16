@@ -4,7 +4,7 @@
 //! history never touches preferences.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,14 @@ pub struct Settings {
     /// what it did rather than happening silently, because a library that
     /// quietly shrank would be indistinguishable from one that lost captures.
     pub keep_days: Option<u32>,
+    /// Where captures are kept, when the user has picked somewhere other than
+    /// the default library folder. `None` means the default.
+    ///
+    /// Changing it does not move anything: captures already taken stay where
+    /// they are, and choosing the old folder again brings them back. That is
+    /// also why this file cannot live in the folder it names - see
+    /// `commands::settings_path`.
+    pub capture_folder: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -53,6 +61,7 @@ impl Default for Settings {
             capture_region_hotkey: Some(DEFAULT_HOTKEY.to_string()),
             auto_copy_to_clipboard: false,
             keep_days: Some(DEFAULT_KEEP_DAYS),
+            capture_folder: None,
         }
     }
 }
@@ -164,6 +173,21 @@ mod tests {
     }
 
     #[test]
+    fn remembers_a_chosen_captures_folder() {
+        let dir = std::env::temp_dir().join(format!("capture-folder-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        let chosen = PathBuf::from("/Volumes/Shared/Screenshots");
+
+        save(&path, &Settings { capture_folder: Some(chosen.clone()), ..Settings::default() }).unwrap();
+        assert_eq!(load(&path).capture_folder, Some(chosen));
+
+        save(&path, &Settings { capture_folder: None, ..Settings::default() }).unwrap();
+        assert_eq!(load(&path).capture_folder, None, "going back to the default is remembered too");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn garbage_json_does_not_panic() {
         let dir = std::env::temp_dir().join(format!("capture-bad-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -183,6 +207,7 @@ mod tests {
             capture_region_hotkey: Some("Alt+KeyQ".into()),
             auto_copy_to_clipboard: false,
             keep_days: Some(90),
+            capture_folder: Some(PathBuf::from("/somewhere/else")),
         };
 
         settings.apply(PreferencesPatch {
@@ -199,6 +224,12 @@ mod tests {
             settings.keep_days,
             Some(90),
             "retention must survive an unrelated preference change too"
+        );
+
+        assert_eq!(
+            settings.capture_folder.as_deref(),
+            Some(Path::new("/somewhere/else")),
+            "the captures folder must survive an unrelated preference change"
         );
 
         settings.apply(PreferencesPatch::default());
@@ -223,6 +254,7 @@ mod tests {
             Some(DEFAULT_KEEP_DAYS),
             "a file written before retention existed opts into the default"
         );
+        assert_eq!(settings.capture_folder, None, "and keeps the default captures folder");
 
         let _ = fs::remove_dir_all(&dir);
     }

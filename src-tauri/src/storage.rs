@@ -168,6 +168,16 @@ pub fn write_thumb(dir: &Path, id: &str, jpeg: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Whether `dir` holds the capture `id`.
+///
+/// For writes that add a file *beside* a capture. Those would otherwise create a
+/// stray file for a capture that is not there - which is what a late thumbnail or
+/// cut-out from an editor still open on the old folder does straight after the
+/// captures folder is changed.
+pub fn has_item(dir: &Path, id: &str) -> bool {
+    is_valid_id(id) && json_path(dir, id).is_file()
+}
+
 fn json_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.json"))
 }
