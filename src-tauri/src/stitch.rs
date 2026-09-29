@@ -43,6 +43,23 @@
 //! the pixels alone, and the guard against picking one of them is only as good
 //! as the distance searched. Searching a different distance per band silently
 //! defeats it - see `pass`.
+//!
+//! # When the bytes do not match
+//!
+//! "The same content rendered twice is the same bytes" is true of most
+//! applications and false of some. Outlook on Windows at fractional display
+//! scaling re-rasterises the message on every scroll, so the antialiasing along
+//! every edge comes out differently each time and no row ever matches its
+//! counterpart exactly. Exact matching finds nothing there, every frame is a
+//! break, and the capture never grows past its first frame.
+//!
+//! So when exact matching has found nothing, the frame is tried once more with
+//! each row reduced to a coarse brightness profile - see `find_redrawn_shift`.
+//! Averaging a row down to a few dozen numbers throws away exactly the edge
+//! pixels a redraw changes and keeps where the ink is, which is what says where
+//! the row came from. It is a fallback and nothing more: exact matching is
+//! tried first and decides every frame it can, because an approximate match can
+//! only ever be as good as the margin it wins by.
 
 use anyhow::{anyhow, Result};
 use image::RgbaImage;
@@ -76,6 +93,32 @@ const EXPLAIN_STRIDE: usize = 4;
 /// A row reduced to segment averages.
 type Mark = [u8; SEGMENTS];
 
+/// Segments a row is averaged down to when joining a frame that was redrawn.
+///
+/// Finer than `SEGMENTS`, because these decide where a frame goes rather than
+/// merely explaining why it went nowhere: they have to tell one line of text
+/// from the next, and a line of text is told apart by where along it the words
+/// fall.
+const PROFILE_SEGMENTS: usize = 96;
+
+/// A row reduced to `PROFILE_SEGMENTS` averages.
+type Profile = [u8; PROFILE_SEGMENTS];
+
+/// Mean distance per segment at which two profiles are the same row redrawn.
+const PROFILE_TOLERANCE: u32 = 10;
+
+/// How far apart a profile's brightest and darkest segments must be for the row
+/// to say anything about where it is. Blank rows are alike everywhere, and
+/// counting them as agreement would let any offset look convincing.
+const PROFILE_VARIETY: u8 = 24;
+
+/// Every second row is enough to find a redrawn frame's offset, and halves the
+/// price of a search that runs on every frame of an application that needs it.
+const REDRAWN_STRIDE: usize = 2;
+
+/// Sampled rows that must agree before a redrawn offset is believed.
+const REDRAWN_MIN_ROWS: usize = 16;
+
 /// Why a frame joined on where it did, or why it did not.
 ///
 /// This exists because "scrolling capture does not work in this application"
@@ -94,6 +137,9 @@ pub enum Diagnosis {
     /// The rows are recognisable but not identical: the application is drawing
     /// its content afresh rather than moving it, so nothing matches exactly
     /// anywhere. Fractional display scaling is the usual reason.
+    ///
+    /// Reported both for a frame joined on by `find_redrawn_shift` and for one
+    /// that even that could not place - the UI only speaks up about the second.
     Redrawn,
     /// The two frames have little in common. Whatever is in the region is
     /// changing on its own rather than scrolling.
@@ -123,6 +169,10 @@ pub struct Stitcher {
     /// The frame the next one will be compared against, and its row hashes.
     previous: RgbaImage,
     previous_hashes: Vec<u64>,
+    /// The previous frame's profiles, kept once computed. An application that
+    /// needs them needs them on every frame, and each frame is the previous one
+    /// the next time round.
+    previous_profiles: Option<Vec<Profile>>,
     /// What the last frame did, and why.
     diagnosis: Diagnosis,
     /// Where the scrolling area ends in a frame - the boundary every frame is
@@ -165,22 +215,22 @@ fn hash_rows(image: &RgbaImage) -> Vec<u64> {
         .collect()
 }
 
-/// Each row averaged down into `SEGMENTS` brightnesses.
+/// Each row averaged down into `N` brightnesses.
 ///
 /// A hash is no use for asking whether two rows are *nearly* the same, since
 /// hashing destroys exactly the nearness the question is about. So the marks
-/// stay as small arrays and get compared as numbers. Nothing on the matching
-/// path uses them - matching stays exact, which is what makes it trustworthy -
-/// and they are computed only when a frame has already failed to match.
-fn mark_rows(image: &RgbaImage) -> Vec<Mark> {
+/// stay as small arrays and get compared as numbers. They are computed only
+/// once a frame has already failed to match exactly: exact matching decides
+/// every frame it can, which is what makes it trustworthy.
+fn mark_rows<const N: usize>(image: &RgbaImage) -> Vec<[u8; N]> {
     let width = image.width() as usize;
     (0..image.height())
         .map(|y| {
             let row = row_bytes(image, y);
-            let mut mark = [0u8; SEGMENTS];
+            let mut mark = [0u8; N];
             for (segment, slot) in mark.iter_mut().enumerate() {
-                let from = width * segment / SEGMENTS;
-                let to = (width * (segment + 1) / SEGMENTS).max(from + 1).min(width);
+                let from = width * segment / N;
+                let to = (width * (segment + 1) / N).max(from + 1).min(width);
                 let mut total = 0u32;
                 for pixel in row[from * 4..to * 4].chunks_exact(4) {
                     total += u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2]);
@@ -198,6 +248,78 @@ fn marks_alike(a: &Mark, b: &Mark) -> bool {
         .all(|(x, y)| x.abs_diff(*y) <= SEGMENT_TOLERANCE)
 }
 
+/// Whether two profiles are the same row, drawn twice.
+///
+/// Judged on the total rather than segment by segment. A redraw moves every
+/// segment a little, and a row that scrolled by a fraction of a pixel moves a
+/// few of them a lot; what it does not do is move the row as a whole the way
+/// swapping in a different line of text does.
+fn profiles_alike(a: &Profile, b: &Profile) -> bool {
+    let budget = PROFILE_TOLERANCE * PROFILE_SEGMENTS as u32;
+    let mut total = 0u32;
+    for (x, y) in a.iter().zip(b.iter()) {
+        total += u32::from(x.abs_diff(*y));
+        // Nearly every comparison in the search is between rows that have
+        // nothing to do with each other, and most of them say so early.
+        if total > budget {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a row has enough going on in it to say where it is.
+fn informative(profile: &Profile) -> bool {
+    let (low, high) = profile
+        .iter()
+        .fold((u8::MAX, u8::MIN), |(low, high), &v| (low.min(v), high.max(v)));
+    high - low >= PROFILE_VARIETY
+}
+
+/// What the fallback made of a frame exact matching could not place.
+enum Redraw {
+    /// Nothing has moved but the antialiasing.
+    Still,
+    /// The picture moved `shift` rows, as seen at row `at` of the frame.
+    Moved { at: u32, shift: u32 },
+    /// No offset stands out: the fallback is no wiser than exact matching.
+    Unknown,
+}
+
+/// A candidate offset: sampled rows that agree at it, out of those that could.
+#[derive(Clone, Copy)]
+struct Candidate {
+    shift: u32,
+    agree: usize,
+    eligible: usize,
+    first: usize,
+}
+
+impl Candidate {
+    /// Whether this candidate's share of agreeing rows is the larger, compared
+    /// as integers so no rounding decides anything.
+    fn beats(&self, other: &Candidate) -> bool {
+        self.agree * other.eligible > other.agree * self.eligible
+    }
+
+    /// Whether `other` is too close behind this one for this to be trusted.
+    ///
+    /// Measured on the rows that *disagree*, which is where the two differ: at
+    /// the right offset hardly any do, and at a wrong one on an ordinary page a
+    /// good share do - even where the page nearly repeats and most rows agree
+    /// at both. A page that truly repeats has next to none disagreeing at
+    /// either, and that is the case this refuses.
+    fn is_rivalled_by(&self, other: &Candidate) -> bool {
+        let misses = |c: &Candidate| c.eligible - c.agree;
+        // Under one row in twenty astray: as good as a match, whatever this
+        // one's own share.
+        let other_nearly_exact = misses(other) * 20 < other.eligible;
+        // Fewer than three times this one's share astray.
+        let other_close = misses(other) * self.eligible < 3 * misses(self) * other.eligible;
+        other_nearly_exact || other_close
+    }
+}
+
 impl Stitcher {
     pub fn new(first: RgbaImage) -> Result<Self> {
         if first.width() == 0 || first.height() == 0 {
@@ -213,6 +335,7 @@ impl Stitcher {
             frame_height: first.height(),
             rows,
             previous_hashes: hash_rows(&first),
+            previous_profiles: None,
             diagnosis: Diagnosis::Exact,
             cut: first.height(),
             previous: first,
@@ -260,6 +383,39 @@ impl Stitcher {
                 return Ok(Advance::Unchanged);
             }
 
+            // Exact matching is out of answers. An application that redraws as
+            // it scrolls still has one, in the rows' profiles.
+            let profiles = mark_rows::<PROFILE_SEGMENTS>(&frame);
+            let was = self
+                .previous_profiles
+                .take()
+                .unwrap_or_else(|| mark_rows::<PROFILE_SEGMENTS>(&self.previous));
+
+            match self.find_redrawn_shift(&profiles, &was) {
+                Redraw::Still => {
+                    // The previous frame stays the reference rather than this
+                    // one. A page creeping a pixel at a time - the tail of a
+                    // smooth scroll - looks still at every step, and adopting
+                    // each frame would drop that pixel every time; measured
+                    // against the frame it left, the creep adds up until it is
+                    // big enough to be seen.
+                    self.previous_profiles = Some(was);
+                    return Ok(Advance::Unchanged);
+                }
+                Redraw::Moved { at, shift } => {
+                    let scroll_end = self.scroll_end(at, shift, |now, then| {
+                        profiles_alike(&profiles[now as usize], &was[then as usize])
+                    });
+                    self.take_new_rows(&frame, scroll_end, shift);
+
+                    self.diagnosis = Diagnosis::Redrawn;
+                    self.adopt(frame, hashes);
+                    self.previous_profiles = Some(profiles);
+                    return Ok(Advance::Added(shift));
+                }
+                Redraw::Unknown => {}
+            }
+
             // Nothing to join this frame onto - but it becomes the frame the
             // next one is measured against all the same. Holding on to the old
             // one instead meant a single flick of the wheel, which easily moves
@@ -269,10 +425,13 @@ impl Stitcher {
             // Content was missed either way; this at least resumes.
             self.diagnosis = self.explain(&frame, &hashes);
             self.adopt(frame, hashes);
+            self.previous_profiles = Some(profiles);
             return Ok(Advance::Lost);
         };
 
-        let scroll_end = self.scroll_end(&hashes, at, shift);
+        let scroll_end = self.scroll_end(at, shift, |now, then| {
+            hashes[now as usize] == self.previous_hashes[then as usize]
+        });
         self.take_new_rows(&frame, scroll_end, shift);
 
         self.diagnosis = Diagnosis::Exact;
@@ -300,8 +459,8 @@ impl Stitcher {
             return Diagnosis::Repeats;
         }
 
-        let marks = mark_rows(frame);
-        let was = mark_rows(&self.previous);
+        let marks = mark_rows::<SEGMENTS>(frame);
+        let was = mark_rows::<SEGMENTS>(&self.previous);
         let recognisable = sampled()
             .filter(|&y| was.iter().any(|old| marks_alike(&marks[y], old)))
             .count();
@@ -332,9 +491,12 @@ impl Stitcher {
             .ok_or_else(|| anyhow!("the stitched image did not fit its own dimensions"))
     }
 
+    /// Make `frame` the one the next is compared against. Its profiles, if the
+    /// caller has them, are for the caller to hand over afterwards.
     fn adopt(&mut self, frame: RgbaImage, hashes: Vec<u64>) {
         self.previous = frame;
         self.previous_hashes = hashes;
+        self.previous_profiles = None;
     }
 
     fn frames_identical(&self, frame: &RgbaImage) -> bool {
@@ -348,7 +510,11 @@ impl Stitcher {
     /// holds all the way down a scrolling page breaks exactly where that content
     /// begins - which makes the break the measurement, with nothing to configure
     /// and nothing to detect up front.
-    fn scroll_end(&self, hashes: &[u64], at: u32, shift: u32) -> u32 {
+    ///
+    /// `corresponds(y, y + shift)` says whether row `y` of this frame is row
+    /// `y + shift` of the previous one - exactly, or as a redraw, depending on
+    /// how the offset was found.
+    fn scroll_end(&self, at: u32, shift: u32, corresponds: impl Fn(u32, u32) -> bool) -> u32 {
         // Rows below this have scrolled in from outside and have no counterpart
         // in the previous frame to be compared against.
         let comparable = self.frame_height - shift;
@@ -363,7 +529,7 @@ impl Stitcher {
         // re-appear at the end of the finished image as a band that did not
         // belong there.
         let mut y = comparable;
-        while y > at && hashes[(y - 1) as usize] != self.previous_hashes[(y - 1 + shift) as usize] {
+        while y > at && !corresponds(y - 1, y - 1 + shift) {
             y -= 1;
         }
 
@@ -459,6 +625,97 @@ impl Stitcher {
         }
 
         None
+    }
+
+    /// How far a redrawn picture scrolled, found from row profiles.
+    ///
+    /// Asked only once exact matching has found nothing. The rules are the ones
+    /// `find_shift` keeps, restated for rows that can only be *alike*:
+    ///
+    /// * **Blank rows are no evidence.** They are alike at every offset, so only
+    ///   rows with something in them are counted at all.
+    /// * **Rows alike in place are pinned, not scrolling.** A header or footer
+    ///   is left out of the count, where it would otherwise vote for no
+    ///   movement at every offset. If nearly everything is alike in place, the
+    ///   page has not moved.
+    /// * **The offset has to win clearly.** Being the best is not enough on a
+    ///   page that repeats - a mail list is nearly as alike one row pitch on -
+    ///   so the best has to beat every offset not beside it by a wide margin,
+    ///   or it decides nothing. See `Candidate::is_rivalled_by` for the margin. Its neighbours are excused because a row a
+    ///   pixel away from itself is still mostly itself, and a scroll by a
+    ///   fraction of a pixel really does sit between two offsets.
+    ///
+    /// Offsets are compared by the *share* of rows that agree rather than the
+    /// count, since a smaller offset leaves more rows to compare and would
+    /// otherwise win on quantity.
+    fn find_redrawn_shift(&self, now: &[Profile], was: &[Profile]) -> Redraw {
+        let height = self.frame_height as usize;
+
+        let sampled: Vec<usize> = (0..height)
+            .step_by(REDRAWN_STRIDE)
+            .filter(|&y| informative(&now[y]))
+            .collect();
+        if sampled.len() < REDRAWN_MIN_ROWS {
+            return Redraw::Unknown;
+        }
+
+        let moving: Vec<usize> = sampled
+            .iter()
+            .copied()
+            .filter(|&y| !profiles_alike(&now[y], &was[y]))
+            .collect();
+        if moving.len() * 10 <= sampled.len() {
+            return Redraw::Still;
+        }
+
+        let mut candidates = Vec::new();
+        for shift in 1..height {
+            let mut eligible = 0;
+            let mut agree = 0;
+            let mut first = None;
+            // `moving` is in order, so the rows with a counterpart this far down
+            // are a prefix of it.
+            for &y in moving.iter().take_while(|&&y| y + shift < height) {
+                eligible += 1;
+                if profiles_alike(&now[y], &was[y + shift]) {
+                    agree += 1;
+                    first.get_or_insert(y);
+                }
+            }
+            // Fewer rows to compare at every larger offset: once too few are
+            // left to reach the minimum, none of the rest can either.
+            if eligible < REDRAWN_MIN_ROWS {
+                break;
+            }
+            if let Some(first) = first.filter(|_| agree >= REDRAWN_MIN_ROWS) {
+                candidates.push(Candidate { shift: shift as u32, agree, eligible, first });
+            }
+        }
+
+        let Some(best) = candidates
+            .iter()
+            .copied()
+            .reduce(|best, next| if next.beats(&best) { next } else { best })
+        else {
+            return Redraw::Unknown;
+        };
+
+        // Most of the rows that moved have to be where the offset says. At the
+        // right one it is nearly all of them; what falls short is content that
+        // changed on its own while the page moved.
+        if best.agree * 10 < best.eligible * 6 {
+            return Redraw::Unknown;
+        }
+
+        let rival = candidates
+            .iter()
+            .filter(|c| c.shift.abs_diff(best.shift) > 2)
+            .any(|c| best.is_rivalled_by(c));
+        if rival {
+            return Redraw::Unknown;
+        }
+
+        Redraw::Moved { at: best.first as u32, shift: best.shift }
     }
 
     /// One sweep of band positions, every band searching the same distance.
@@ -828,23 +1085,6 @@ mod tests {
         assert_same(&stitched, &window(&page, 0, (top - step) + frame_height, 0, 0));
     }
 
-    /// A page carrying text on nearly every row, the way a mail list at reading
-    /// size does - as opposed to `document`, which is mostly blank.
-    fn dense(width: u32, height: u32) -> RgbaImage {
-        RgbaImage::from_fn(width, height, |x, y| {
-            let line = y % 16;
-            let ink = line < 11 && line != 5 && {
-                let word = (x / 7 + y / 16 * 3) % 11;
-                word != 0 && (x + y * 5) % 3 != 0
-            };
-            if ink {
-                image::Rgba([30, 30, 34, 255])
-            } else {
-                image::Rgba([252, 252, 250, 255])
-            }
-        })
-    }
-
     /// The same frame, redrawn.
     ///
     /// An application that re-rasterises as it scrolls hands back the same
@@ -882,22 +1122,195 @@ mod tests {
         })
     }
 
-    /// An application that redraws as it scrolls has to be told apart from one
-    /// that repeats and from one that is not scrolling, because the three want
-    /// different things done about them and only the machine it fails on can
-    /// say which is happening.
+    /// A hash of `n`, for drawing things that must not repeat.
+    fn scramble(n: u32) -> u32 {
+        let mut x = n.wrapping_mul(0x9e37_79b9);
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x85eb_ca6b);
+        x ^= x >> 13;
+        x
+    }
+
+    /// Paragraphs of text that, like real text, never repeat.
+    ///
+    /// A page drawn from a pattern comes round again sooner than it looks once
+    /// its rows are averaged into profiles - the texture inside each word is
+    /// the first thing averaging throws away - and on it an offset and that
+    /// offset plus the period are genuinely the same answer. Here the words,
+    /// their lengths, where each line ends and which lines are blank all come
+    /// from a hash.
+    fn prose(width: u32, height: u32) -> RgbaImage {
+        RgbaImage::from_fn(width, height, |x, y| {
+            let (line, row) = (y / 18, y % 18);
+            let ends_at = width / 2 + scramble(line) % (width / 2);
+            let ink = !scramble(line ^ 0x5555).is_multiple_of(7)
+                && (3..15).contains(&row)
+                && x < ends_at
+                && !scramble(line * 1009 + x / 6).is_multiple_of(5)
+                && scramble(line * 100_003 + x * 31 + row * 7).is_multiple_of(3);
+            if ink {
+                image::Rgba([30, 30, 34, 255])
+            } else {
+                image::Rgba([252, 252, 250, 255])
+            }
+        })
+    }
+
+    /// Whether two images show the same thing, allowing for a redraw.
+    fn assert_alike(left: &RgbaImage, right: &RgbaImage) {
+        assert_eq!(
+            (left.width(), left.height()),
+            (right.width(), right.height()),
+            "size"
+        );
+        let (a, b) = (
+            mark_rows::<PROFILE_SEGMENTS>(left),
+            mark_rows::<PROFILE_SEGMENTS>(right),
+        );
+        for y in 0..a.len() {
+            assert!(profiles_alike(&a[y], &b[y]), "row {y} is not the row it should be");
+        }
+    }
+
+    /// The Outlook case: an application that re-rasterises as it scrolls, so
+    /// not one row ever matches exactly. It used to come back `Lost` on every
+    /// frame, and the capture never grew past the first.
     #[test]
-    fn a_page_redrawn_as_it_scrolls_is_reported_as_redrawn() {
-        let page = dense(400, 2400);
+    fn a_page_redrawn_as_it_scrolls_is_still_stitched() {
+        let page = prose(400, 2400);
+        let frame_height = 600;
+
+        let mut stitcher = Stitcher::new(redrawn(&window(&page, 0, frame_height, 0, 0), 0)).unwrap();
+        let mut top = 0;
+        for (n, step) in [90u32, 37, 150, 8, 211, 64, 120].into_iter().enumerate() {
+            top += step;
+            let frame = redrawn(&window(&page, top, frame_height, 0, 0), n as u8 + 1);
+            assert_eq!(stitcher.push(frame).unwrap(), Advance::Added(step), "at scroll {top}");
+            assert_eq!(stitcher.diagnosis(), Diagnosis::Redrawn);
+        }
+
+        let stitched = stitcher.finish().unwrap();
+        assert_alike(&stitched, &window(&page, 0, top + frame_height, 0, 0));
+    }
+
+    /// Pinned bands, redrawn along with everything else, still go in once.
+    #[test]
+    fn a_redrawn_page_keeps_its_header_and_footer_once() {
+        let page = prose(400, 2400);
+        let (frame_height, header, footer, step) = (600u32, 60u32, 40u32, 70u32);
+
+        let mut stitcher =
+            Stitcher::new(redrawn(&window(&page, 0, frame_height, header, footer), 0)).unwrap();
+        let mut top = step;
+        let mut n = 1u8;
+        while top + frame_height <= 1500 {
+            let frame = redrawn(&window(&page, top, frame_height, header, footer), n);
+            assert_eq!(stitcher.push(frame).unwrap(), Advance::Added(step), "at scroll {top}");
+            top += step;
+            n += 1;
+        }
+
+        // Told apart by colour rather than compared against the page: the
+        // redraw is heaviest where a solid band meets the page, and a row
+        // either side of one is not the page's row, it is the screen's.
+        let stitched = stitcher.finish().unwrap();
+        assert_eq!(stitched.height(), (top - step) + frame_height);
+        let mostly = |y: u32, test: fn(&image::Rgba<u8>) -> bool| {
+            (0..stitched.width()).filter(|&x| test(stitched.get_pixel(x, y))).count() * 2
+                > stitched.width() as usize
+        };
+        // Wide margins, because the redraw moves an edge row's pixels by up to
+        // 63 either way.
+        let is_header = |y| mostly(y, |p| p[0] < 80 && p[1] < 80 && p[2] < 80);
+        let is_footer = |y| mostly(y, |p| p[0] > 120 && p[1] < 110 && p[2] > 120);
+
+        let height = stitched.height();
+        for y in 0..height {
+            let in_header = y < header;
+            let in_footer = y >= height - footer;
+            assert_eq!(is_header(y), in_header, "header band wrong at row {y}");
+            assert_eq!(is_footer(y), in_footer, "footer band wrong at row {y}");
+        }
+    }
+
+    /// Redrawn frames of a page that has not moved must add nothing - and in
+    /// particular must not creep forward a row at a time, which is what an
+    /// approximate match of a row against its neighbour would do.
+    #[test]
+    fn a_redrawn_still_page_adds_nothing() {
+        let page = prose(400, 1200);
+        let frame = window(&page, 100, 600, 0, 0);
+
+        let mut stitcher = Stitcher::new(redrawn(&frame, 0)).unwrap();
+        let before = stitcher.height();
+        for n in 1..6 {
+            assert_eq!(stitcher.push(redrawn(&frame, n)).unwrap(), Advance::Unchanged);
+        }
+        assert_eq!(stitcher.height(), before);
+    }
+
+    /// The tail of a smooth scroll moves a pixel at a time, and every step on
+    /// its own looks still. None of those pixels may go missing.
+    #[test]
+    fn a_redrawn_page_creeping_a_pixel_at_a_time_loses_nothing() {
+        let page = prose(400, 1200);
+        let frame_height = 600;
+
+        let mut stitcher = Stitcher::new(redrawn(&window(&page, 0, frame_height, 0, 0), 0)).unwrap();
+        let mut top = 0;
+        for n in 1..=40u8 {
+            top += 1;
+            stitcher
+                .push(redrawn(&window(&page, top, frame_height, 0, 0), n))
+                .unwrap();
+        }
+        // Whatever the last pixel or two did, a final larger step has to land
+        // the picture exactly where the page is.
+        top += 50;
+        stitcher
+            .push(redrawn(&window(&page, top, frame_height, 0, 0), 99))
+            .unwrap();
+
+        let stitched = stitcher.finish().unwrap();
+        assert_alike(&stitched, &window(&page, 0, top + frame_height, 0, 0));
+    }
+
+    /// Approximate matching must not undo the guard against guessing on a page
+    /// of interchangeable rows: redrawn, such a page is no easier to place.
+    #[test]
+    fn a_redrawn_page_of_identical_rows_is_not_guessed_at() {
+        let (frame_height, item, step) = (600u32, 48u32, 70u32);
+        let page = list(120, 2400, item);
+
+        let mut stitcher = Stitcher::new(redrawn(&window(&page, 0, frame_height, 0, 0), 0)).unwrap();
+        let mut top = step;
+        let mut n = 1u8;
+        while top + frame_height <= page.height() {
+            let advance = stitcher
+                .push(redrawn(&window(&page, top, frame_height, 0, 0), n))
+                .unwrap();
+            assert!(
+                !matches!(advance, Advance::Added(k) if k != step),
+                "guessed a wrong offset {advance:?} at scroll {top}"
+            );
+            top += step;
+            n = n.wrapping_add(1);
+        }
+    }
+
+    /// A redrawn page scrolled past the overlap is a gap all the same, and has
+    /// to be reported as one rather than joined on at a guess.
+    #[test]
+    fn a_redrawn_jump_past_the_overlap_is_reported() {
+        let page = prose(400, 2400);
         let frame_height = 600;
 
         let mut stitcher = Stitcher::new(redrawn(&window(&page, 0, frame_height, 0, 0), 0)).unwrap();
         let advance = stitcher
-            .push(redrawn(&window(&page, 90, frame_height, 0, 0), 1))
+            .push(redrawn(&window(&page, 900, frame_height, 0, 0), 1))
             .unwrap();
 
-        assert_eq!(advance, Advance::Lost, "exact matching cannot join a redrawn frame");
-        assert_eq!(stitcher.diagnosis(), Diagnosis::Redrawn);
+        assert_eq!(advance, Advance::Lost);
     }
 
     /// A page of interchangeable rows has its rows all present byte for byte;

@@ -24,7 +24,9 @@ import type { ScrollProgress, ScrollReason } from "../lib/ipc";
  */
 const TROUBLE: Partial<Record<ScrollReason, string>> = {
   repeats: "Rows here look identical - try including more of the window",
-  redrawn: "This app redraws as it scrolls - try display scaling at 100%",
+  // A redrawn page is joined on approximately now, so one that still gets here
+  // has usually moved too far between frames to be placed.
+  redrawn: "This app redraws as it scrolls - try scrolling more slowly",
   changed: "This area is changing on its own, not scrolling",
 };
 

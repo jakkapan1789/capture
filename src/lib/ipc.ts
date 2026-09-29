@@ -194,7 +194,8 @@ export type ScrollReason =
   | "exact"
   /** Rows all present but no single offset fits: a page of identical rows. */
   | "repeats"
-  /** Content recognisable but redrawn rather than moved, so nothing matches. */
+  /** Content recognisable but redrawn rather than moved, so nothing matches
+   * exactly. Joined on approximately when it can be; reported only when not. */
   | "redrawn"
   /** The region is changing on its own rather than scrolling. */
   | "changed";
