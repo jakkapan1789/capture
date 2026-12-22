@@ -119,6 +119,29 @@ const AUTOSAVE_DELAY = 600;
 const BACKGROUND_NAME = "capture-background";
 
 /**
+ * The key a shortcut means, independent of the keyboard layout.
+ *
+ * `event.key` is the character typed, so with a Thai (or Russian, Greek...)
+ * layout active the Z key reports "ผ" and Cmd+Z never matched - every shortcut
+ * in the editor silently stopped working. When the key is not a plain ASCII
+ * character this falls back to `event.code`, the physical key, which is the same
+ * on every layout. ASCII still wins when there is one, so on AZERTY Cmd+Z stays
+ * on the key labelled Z rather than moving to where Z sits on a US keyboard.
+ */
+function shortcutKey(event: KeyboardEvent): string {
+  if (event.key.length === 1 && event.key.charCodeAt(0) < 128) {
+    return event.key.toLowerCase();
+  }
+  const { code } = event;
+  if (code.startsWith("Key")) return code.slice(3).toLowerCase();
+  if (code.startsWith("Digit")) return code.slice(5);
+  if (code === "Equal") return "=";
+  if (code === "Minus") return "-";
+  // Named keys - Escape, Enter, arrows - are the same on every layout.
+  return event.key;
+}
+
+/**
  * Single-key tool shortcuts.
  *
  * Only the shapes that had a key before the shape menu existed, plus L for the
@@ -1160,25 +1183,30 @@ export default function Editor({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      // Never steal keys while the text editor or a modal is open.
+      // Never steal keys while the text editor or a modal is open. Settings
+      // is a page laid over the editor, which stays mounted underneath it, so
+      // without this Cmd+Z on the Settings page would undo an edit out of sight.
       if (editingId) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
       const target = event.target as HTMLElement | null;
       if (target && ["INPUT", "TEXTAREA"].includes(target.tagName)) return;
+
+      const key = shortcutKey(event);
 
       // Zoom, on the combinations every other app uses. `=` as well as `+`,
       // because the key is only a plus with Shift held and nobody holds it.
       if (event.metaKey || event.ctrlKey) {
-        if (event.key === "=" || event.key === "+") {
+        if (key === "=" || key === "+") {
           event.preventDefault();
           zoomAbout(zoom * ZOOM_STEP);
           return;
         }
-        if (event.key === "-" || event.key === "_") {
+        if (key === "-" || key === "_") {
           event.preventDefault();
           zoomAbout(zoom / ZOOM_STEP);
           return;
         }
-        if (event.key === "0") {
+        if (key === "0") {
           event.preventDefault();
           zoomAbout(1);
           return;
@@ -1186,31 +1214,31 @@ export default function Editor({
       }
 
       // Undo/redo. Cmd+Shift+Z is the mac redo; Ctrl+Y is the Windows one.
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
+      if ((event.metaKey || event.ctrlKey) && key === "z") {
         event.preventDefault();
         if (event.shiftKey) redo();
         else undo();
         return;
       }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "y") {
+      if ((event.metaKey || event.ctrlKey) && key === "y") {
         event.preventDefault();
         redo();
         return;
       }
 
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "c") {
+      if ((event.metaKey || event.ctrlKey) && key === "c") {
         event.preventDefault();
         copySelection(selectedIds);
         return;
       }
 
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "v") {
+      if ((event.metaKey || event.ctrlKey) && key === "v") {
         event.preventDefault();
         paste();
         return;
       }
 
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "a") {
+      if ((event.metaKey || event.ctrlKey) && key === "a") {
         event.preventDefault();
         setSelectedIds(annotations.filter(isSelectable).map((annotation) => annotation.id));
         return;
@@ -1268,7 +1296,7 @@ export default function Editor({
         return;
       }
 
-      const shortcut = SHORTCUTS[event.key.toLowerCase()];
+      const shortcut = SHORTCUTS[key];
       if (shortcut && !event.metaKey && !event.ctrlKey) selectTool(shortcut);
     };
 
