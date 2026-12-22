@@ -792,26 +792,37 @@ large monitor.
 adding the ellipse tool alone moved the width from 883 to 919, and adding one
 retention row moved Settings from 538 to 626.
 
-## Deleting a capture moves it to the trash
+## Deleting a capture moves it to the Deleted folder
 
-Deletion goes through the OS trash - Recycle Bin on Windows, Trash on macOS - via
-the `trash` crate, not `fs::remove_file`. Two reasons, and the second is the one
-that forced it:
+Nothing in this app unlinks a capture. `storage::delete_items` renames every file
+of a capture - PNG, thumbnail, JSON, cut-out pieces - into `<gallery>/Deleted/`,
+and `prune_pieces` does the same with a piece no annotation refers to any more.
+Settings has a **Show** button that reveals the folder; emptying it is the user's
+job, in their own file manager.
 
-A deleted capture can be recovered, which fits an app whose whole point is not
-losing your edits.
+The reason is antivirus. An unsigned app that captures the screen and then
+deletes a burst of files looks exactly like ransomware or a wiper to Windows
+antivirus, which quarantined a bulk delete here. Unlinking did that first; moving
+to the Recycle Bin through the `trash` crate (the Shell's `IFileOperation`) was
+the next attempt, and is still a delete as far as those heuristics go. A rename
+inside one folder removes nothing and changes no file's contents. It is a
+mitigation, not a cure: the real fix is a code-signing certificate.
 
-And an unsigned app that captures the screen and then unlinks a burst of files
-looks exactly like ransomware or a wiper to Windows antivirus - which quarantined
-a bulk delete here. The trash crate uses the Shell's own `IFileOperation`
-(`FOF_ALLOWUNDO`), the same call Explorer makes, so the removal is indistinguishable
-from a normal delete rather than a heuristic match. It is a mitigation, not a
-cure: the real fix is a code-signing certificate, without which a native
-screen-capturing binary will keep drawing suspicion.
+Two properties keep it cheap and safe:
 
-Tests never touch the real trash. `remove_files` permanently deletes under
-`#[cfg(test)]`, so the suite stays hermetic and needs no trash to exist; an
-`#[ignore]`d test exercises the actual crate against the real Trash on demand.
+- **It is inside the gallery directory**, so it is always on the same volume and
+  a move is always a plain rename. And `scan` only reads `*.json` entries directly
+  in the gallery, so the listing walks past the whole folder - deleted captures
+  cost it nothing, which is the point of moving them out at all.
+- **Nothing is overwritten.** A name already taken in the folder gets a ` (n)`
+  suffix, because `fs::rename` replaces silently on both platforms.
+
+The JSON moves first, since it is what makes a capture a gallery item. If it
+will not move - a file locked on Windows - the capture stays whole and listed,
+and the call reports it once the rest of the batch is done.
+
+Retention (`keep_days`) goes through the same path, so the age sweep frees no
+disk space by itself either.
 
 ## The library lives in the pictures directory, named after the product
 

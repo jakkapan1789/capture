@@ -219,7 +219,7 @@ export default function AllCapturesPage({ total, onOpen, onDelete, onClose }: Pr
           <span>Double-click a capture to open it, or press Enter.</span>
           <span className="all-captures-footer-spacer" />
           <TrashIcon size={14} />
-          <span>Deleted captures go to the trash and can be recovered.</span>
+          <span>Deleted captures are moved to the Deleted folder, not erased.</span>
         </footer>
       )}
     </div>

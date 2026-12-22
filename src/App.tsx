@@ -323,8 +323,8 @@ function CaptureApp() {
       const gone = event.payload;
       flash(
         gone === 1
-          ? "Removed 1 capture past the age limit"
-          : `Removed ${gone} captures past the age limit`,
+          ? "Moved 1 capture past the age limit to the Deleted folder"
+          : `Moved ${gone} captures past the age limit to the Deleted folder`,
       );
       void refresh();
     });
@@ -377,9 +377,9 @@ function CaptureApp() {
   /**
    * Take captures off screen first, remove their files afterwards.
    *
-   * The removal goes through the OS trash, which is a Shell file operation
-   * costing real milliseconds - waiting on it before repainting is what made
-   * deleting a large selection feel like a hang. Nothing on screen depends on
+   * The removal moves every file of every capture into the Deleted folder,
+   * which costs real milliseconds on a large selection - waiting on it before
+   * repainting is what made deleting one feel like a hang. Nothing on screen depends on
    * the result, so the strip updates now and the files follow.
    *
    * The reconciling `refresh` at the end is what makes a failed delete visible:

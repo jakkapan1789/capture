@@ -36,12 +36,13 @@ pub struct Settings {
     /// doing, and silently replacing what is in it is not a thing to opt someone
     /// into.
     pub auto_copy_to_clipboard: bool,
-    /// Delete captures older than this many days, or `None` to keep them all.
+    /// Retire captures older than this many days, or `None` to keep them all.
     ///
     /// On by default, which is the one preference here that removes the user's
     /// own data - so two things make it safe rather than merely convenient.
-    /// Deletions go to the OS trash like every other delete in this app (see
-    /// `storage::remove_files`), so a sweep is recoverable; and the sweep says
+    /// Retired captures are moved into the Deleted folder like every other
+    /// delete in this app (see `storage::delete_items`), so a sweep is
+    /// recoverable and never unlinks anything; and the sweep says
     /// what it did rather than happening silently, because a library that
     /// quietly shrank would be indistinguishable from one that lost captures.
     pub keep_days: Option<u32>,

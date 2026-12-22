@@ -2,11 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 
 import { buildAccelerator, formatAccelerator, isModifierCode, MAX_KEYS } from "../lib/hotkey";
 import {
-  appInfo,
+  deletedFolderPath,
   getSettings,
   setCaptureHotkey,
   updatePreferences,
-  type AppInfo,
   type PreferencesPatch,
   type SettingsView,
 } from "../lib/ipc";
@@ -54,13 +53,6 @@ export default function SettingsDialog({
   onCaptureFolderChange,
 }: Props) {
   const [settings, setSettings] = useState<SettingsView | null>(null);
-  /**
-   * Runtime facts - which platform, so the retention hint can name its trash.
-   *
-   * The captures folder used to be read from here too. It is a setting now, so it
-   * arrives with the settings view instead and changes along with it.
-   */
-  const [info, setInfo] = useState<AppInfo | null>(null);
   const [recording, setRecording] = useState(false);
   /** Modifiers shown live while the user is still holding keys down. */
   const [held, setHeld] = useState("");
@@ -106,8 +98,20 @@ export default function SettingsDialog({
       .catch((cause) => setError(`Could not load settings: ${cause}`));
   }, [applyView]);
 
-  useEffect(() => {
-    void appInfo().then(setInfo).catch(() => setInfo(null));
+  /**
+   * Reveal the Deleted folder, where every deleted capture is moved.
+   *
+   * The app never erases a capture itself - see `storage::delete_items` - so this
+   * is how the user gets the space back: they empty the folder in their own file
+   * manager.
+   */
+  const showDeletedFolder = useCallback(async () => {
+    setFolderError(null);
+    try {
+      await revealItemInDir(await deletedFolderPath());
+    } catch (cause) {
+      setFolderError(`Could not open the Deleted folder: ${cause}`);
+    }
   }, []);
 
   const setPreference = useCallback(
@@ -402,8 +406,7 @@ export default function SettingsDialog({
             <div className="setting-text">
               <strong>Keep captures for</strong>
               <span>
-                Older ones are moved to the {info?.os === "windows" ? "Recycle Bin" : "Trash"} when
-                the app starts, so they can still be recovered.
+                Older ones are moved to the Deleted folder when the app starts.
               </span>
             </div>
 
@@ -468,6 +471,27 @@ export default function SettingsDialog({
               onClick={() => void chooseFolder()}
             >
               Change...
+            </button>
+          </div>
+
+          <div className="setting">
+            <div className="setting-text">
+              <strong>Deleted captures</strong>
+              <span>
+                Deleting only moves a capture into the Deleted folder - nothing is
+                erased. Empty that folder yourself to free up space.
+              </span>
+            </div>
+
+            <button
+              type="button"
+              className="btn"
+              disabled={!settings}
+              onClick={() => void showDeletedFolder()}
+              title="Open the Deleted folder in the file manager"
+            >
+              <FolderIcon size={15} />
+              Show
             </button>
           </div>
         </section>

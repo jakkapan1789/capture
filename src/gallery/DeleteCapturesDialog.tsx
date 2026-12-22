@@ -135,7 +135,7 @@ export default function DeleteCapturesDialog({ total, onDelete, onClose }: Props
         <section className="setting">
           <div className="setting-text">
             <strong>Which captures</strong>
-            <span>Deleting removes the image and its annotations.</span>
+            <span>The image and its annotations move to the Deleted folder; open it from Settings to free up space.</span>
           </div>
 
           <Select

@@ -7,6 +7,7 @@
 //! <app-data>/gallery/<id>.thumb.jpg   downscaled, for the gallery strip
 //! <app-data>/gallery/<id>.json        metadata + annotation objects
 //! <app-data>/gallery/<id>.piece-<pid>.png   flattened cut-out, if any
+//! <app-data>/gallery/Deleted/               deleted captures, moved not unlinked
 //! ```
 //!
 //! The PNG is the pristine capture and the JSON holds the annotations as data.
@@ -260,14 +261,25 @@ fn pieces_of_any(dir: &Path, ids: &HashSet<&str>) -> Vec<PathBuf> {
 ///
 /// Undoing a cut, or deleting the piece, leaves its PNG behind - the frontend
 /// owns the annotation model and cannot be asked to clean up files. So every
-/// save states which pieces are still live and anything else is removed. Called
-/// from `save_annotations`, which already runs on every edit.
+/// save states which pieces are still live and anything else is moved into
+/// [`deleted_dir`] - never unlinked, like every other removal here (see
+/// [`delete_items`]). Called from `save_annotations`, which already runs on
+/// every edit.
 pub fn prune_pieces(dir: &Path, capture_id: &str, live: &[String]) -> Result<()> {
     validate_id(capture_id)?;
-    for (path, piece_id) in pieces_of(dir, capture_id) {
-        if !live.iter().any(|id| id == &piece_id) {
-            let _ = fs::remove_file(path);
-        }
+    let stale: Vec<PathBuf> = pieces_of(dir, capture_id)
+        .into_iter()
+        .filter(|(_, piece_id)| !live.iter().any(|id| id == piece_id))
+        .map(|(path, _)| path)
+        .collect();
+    if stale.is_empty() {
+        return Ok(());
+    }
+
+    let deleted = deleted_dir(dir);
+    fs::create_dir_all(&deleted)?;
+    for path in stale {
+        let _ = move_into(&path, &deleted);
     }
     Ok(())
 }
@@ -598,12 +610,12 @@ pub fn count_before(dir: &Path, cutoff: Option<u64>) -> Result<usize> {
     Ok(ids_before(dir, cutoff)?.len())
 }
 
-/// Delete every capture taken before `cutoff`, or all of them for `None`.
+/// Retire every capture taken before `cutoff`, or all of them for `None`.
 ///
 /// Selecting here rather than in the caller is the same point as
 /// [`count_before`]. Removal still goes through [`delete_items`], so a cleanup
-/// of any size remains one directory scan and one trash operation - see
-/// `remove_files` for why that second one matters more than it looks.
+/// of any size remains one directory scan - see that function for where the
+/// files actually go.
 pub fn delete_before(dir: &Path, cutoff: Option<u64>) -> Result<usize> {
     let doomed = ids_before(dir, cutoff)?;
     if doomed.is_empty() {
@@ -620,12 +632,43 @@ pub fn delete_item(dir: &Path, id: &str) -> Result<()> {
     delete_items(dir, std::slice::from_ref(&id))
 }
 
-/// Delete several captures with one directory scan and one trash operation.
+/// Folder inside the gallery that deleted captures are moved into.
 ///
-/// Both costs are per *call*, not per file: the scan reads the whole gallery
-/// directory, and the trash operation pays for a Shell file operation. Deleting
-/// captures one at a time paid both once each, which is what made clearing a
+/// Visible and plainly named because the user is the one who empties it: the
+/// app never unlinks a capture, it only takes it out of the gallery.
+pub const DELETED_DIR: &str = "Deleted";
+
+/// Where [`delete_items`] puts a capture's files.
+///
+/// Inside the gallery directory rather than beside it, for two reasons. It is
+/// guaranteed to be on the same volume, so a move is always a plain rename and
+/// never a copy. And it is a directory, so [`scan`] - which only looks at
+/// `*.json` entries directly in the gallery - walks straight past it: retired
+/// captures cost the listing nothing.
+pub fn deleted_dir(dir: &Path) -> PathBuf {
+    dir.join(DELETED_DIR)
+}
+
+/// Take several captures out of the gallery by moving their files into
+/// [`deleted_dir`].
+///
+/// **Nothing is unlinked.** Deleting used to hand the files to the OS trash, and
+/// before that to `fs::remove_file`. An unsigned app that captures the screen and
+/// then deletes a burst of files matches the ransomware and wiper heuristics in
+/// Windows antivirus - a bulk delete here was quarantined - and even the Shell's
+/// own trash operation is still a delete as far as those heuristics go. A rename
+/// within one folder changes no file's contents and removes nothing, so there is
+/// no deletion to match. The user frees the space themselves, from the folder
+/// Settings opens for them.
+///
+/// One directory scan for the whole batch, for the pieces: the scan reads the
+/// whole gallery directory, and paying it per capture is what made clearing a
 /// large selection take seconds.
+///
+/// The JSON moves first, because it is what makes a capture a gallery item. If
+/// it will not move - a file locked by another program on Windows - the capture
+/// is left whole and still listed rather than half-moved, and the call reports
+/// it after finishing the rest of the batch.
 pub fn delete_items(dir: &Path, ids: &[&str]) -> Result<()> {
     for id in ids {
         validate_id(id)?;
@@ -634,77 +677,71 @@ pub fn delete_items(dir: &Path, ids: &[&str]) -> Result<()> {
         return Ok(());
     }
 
-    let mut targets: Vec<PathBuf> = ids
+    let deleted = deleted_dir(dir);
+    fs::create_dir_all(&deleted)
+        .with_context(|| format!("creating {}", deleted.display()))?;
+
+    let mut retired: HashSet<&str> = HashSet::new();
+    let mut stuck: Vec<&str> = Vec::new();
+    for id in ids {
+        let json = json_path(dir, id);
+        if !json.exists() || move_into(&json, &deleted).is_ok() {
+            retired.insert(id);
+        } else {
+            stuck.push(id);
+        }
+    }
+
+    // Best effort from here: the capture is already out of the gallery, and a
+    // file that will not move is a stray in the folder, not a lost capture.
+    let mut leftovers: Vec<PathBuf> = retired
         .iter()
-        .flat_map(|id| {
-            [
-                png_path(dir, id),
-                thumb_path(dir, id),
-                legacy_thumb_path(dir, id),
-                json_path(dir, id),
-            ]
-        })
+        .flat_map(|id| [png_path(dir, id), thumb_path(dir, id), legacy_thumb_path(dir, id)])
         .collect();
-    // Cut-outs are stored as sibling files, so deleting a capture has to take
-    // them with it or they are orphaned forever - nothing else references them.
-    targets.extend(pieces_of_any(dir, &ids.iter().copied().collect()));
-
-    remove_files(targets);
-    Ok(())
-}
-
-/// Send a capture's files to the OS trash, deleting them only if that is not
-/// possible.
-///
-/// Moving to the Recycle Bin / Trash rather than unlinking earns two things: a
-/// deleted capture can be recovered, and the removal goes through the Shell's
-/// own file operation instead of a raw `unlink`. That second one matters more
-/// than it sounds: an unsigned app that captures the screen and then deletes a
-/// burst of files trips the ransomware and wiper heuristics in Windows
-/// antivirus, which is what quarantined a bulk delete here. The Shell operation
-/// is indistinguishable from Explorer deleting a file, because it is the same
-/// call.
-///
-/// Only paths that exist are offered - `trash` errors on a missing one, and a
-/// half-written capture must still be fully removable. If there is no trash to
-/// move to, as in a headless or sandboxed environment, it falls back to a
-/// permanent delete so a delete never simply fails.
-///
-/// The fallback is tried per file before it gives up on the trash entirely.
-/// `delete_all` is one operation that fails as a whole, so with a batched delete
-/// a single locked or vanished path would otherwise send a few hundred
-/// recoverable captures to a permanent unlink - both losing them and producing
-/// exactly the burst of raw deletes this routine exists to avoid.
-fn remove_files(paths: Vec<PathBuf>) {
-    let existing: Vec<PathBuf> = paths.into_iter().filter(|path| path.exists()).collect();
-    if existing.is_empty() {
-        return;
+    // Cut-outs are stored as sibling files, so they have to follow the capture
+    // or they are orphaned forever - nothing else references them.
+    leftovers.extend(pieces_of_any(dir, &retired));
+    for path in leftovers {
+        if path.exists() {
+            let _ = move_into(&path, &deleted);
+        }
     }
 
-    for path in refused_by_the_trash(existing) {
-        let _ = fs::remove_file(path);
+    if stuck.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "could not move {} to the {DELETED_DIR} folder: {}",
+            if stuck.len() == 1 { "a capture" } else { "some captures" },
+            stuck.join(", ")
+        ))
     }
 }
 
-/// The paths the trash would not take, which are the only ones to unlink.
-#[cfg(not(test))]
-fn refused_by_the_trash(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    if trash::delete_all(&paths).is_ok() {
-        return Vec::new();
+/// Move a file into `folder` under its own name, never over another file.
+///
+/// A name already taken there - a capture deleted, and a later one given the
+/// same id - gets a ` (n)` suffix like a file manager would, rather than
+/// replacing it: `fs::rename` replaces silently on both platforms, and the copy
+/// already in the folder is one the user has not emptied yet.
+fn move_into(path: &Path, folder: &Path) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("path has no file name"))?;
+    let mut target = folder.join(name);
+
+    if target.exists() {
+        let name = name.to_string_lossy();
+        // Split before the first dot, so `cap-1.thumb.jpg` keeps `.thumb.jpg`
+        // together and the files of one capture still sort side by side.
+        let (stem, rest) = name.split_at(name.find('.').unwrap_or(name.len()));
+        target = (1..)
+            .map(|n| folder.join(format!("{stem} ({n}){rest}")))
+            .find(|candidate| !candidate.exists())
+            .expect("an unbounded range always yields a free name");
     }
 
-    paths
-        .into_iter()
-        .filter(|path| trash::delete(path).is_err())
-        .collect()
-}
-
-/// Tests must not move files into the developer's or the CI runner's trash, and
-/// must not depend on one existing; they exercise the same target list and just
-/// remove permanently.
-#[cfg(test)]
-fn refused_by_the_trash(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    paths
+    fs::rename(path, target)
 }
 
 #[cfg(test)]
@@ -905,22 +942,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Proves the trash integration works on this machine.
-    ///
-    /// Ignored, and it moves a real file to the real Trash - run it deliberately
-    /// with `cargo test -- --ignored`. The unit tests deliberately do *not* trash
-    /// (see `remove_files`), so this is the only thing that exercises the actual
-    /// crate rather than the permanent-delete fallback.
+    /// Deleting moves, it never unlinks: every file of a capture ends up in the
+    /// Deleted folder with its bytes intact, and the listing does not see it.
     #[test]
-    #[ignore]
-    fn trash_moves_a_file_off_its_path() {
-        let dir = std::env::temp_dir().join(format!("capture-trash-{}", now_millis()));
-        fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("delete-me.txt");
-        fs::write(&file, b"scratch").unwrap();
+    fn deleting_moves_a_capture_into_the_deleted_folder() {
+        let dir = std::env::temp_dir().join(format!("capture-retire-{}", now_millis()));
+        write_fixture(&dir, "cap-1000", 1000);
+        write_piece(&dir, "cap-1000", "piece", b"cut").unwrap();
+        write_fixture(&dir, "cap-2000", 2000);
 
-        trash::delete(&file).expect("move to trash");
-        assert!(!file.exists(), "the file should no longer be at its path");
+        delete_item(&dir, "cap-1000").unwrap();
+
+        let deleted = deleted_dir(&dir);
+        assert_eq!(fs::read(deleted.join("cap-1000.png")).unwrap(), b"png");
+        assert_eq!(fs::read(deleted.join("cap-1000.thumb.jpg")).unwrap(), b"jpg");
+        assert!(deleted.join("cap-1000.json").is_file());
+        assert_eq!(fs::read(deleted.join("cap-1000.piece-piece.png")).unwrap(), b"cut");
+
+        let page = list_items(&dir, None).unwrap();
+        assert_eq!(ids_of(&page), ["cap-2000"], "the Deleted folder is not part of the gallery");
+
+        // The same id deleted again must not overwrite the copy already there.
+        write_fixture(&dir, "cap-1000", 1000);
+        fs::write(png_path(&dir, "cap-1000"), b"second").unwrap();
+        delete_item(&dir, "cap-1000").unwrap();
+        assert_eq!(fs::read(deleted.join("cap-1000.png")).unwrap(), b"png");
+        assert_eq!(fs::read(deleted.join("cap-1000 (1).png")).unwrap(), b"second");
+        assert!(deleted.join("cap-1000 (1).json").is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -940,6 +988,11 @@ mod tests {
 
         assert_eq!(read_piece(&dir, capture, "keep").unwrap(), b"png-a");
         assert!(read_piece(&dir, capture, "drop").is_err(), "unreferenced piece should be gone");
+        assert_eq!(
+            fs::read(deleted_dir(&dir).join("cap-1.piece-drop.png")).unwrap(),
+            b"png-b",
+            "pruning moves a piece aside rather than unlinking it"
+        );
         assert_eq!(read_piece(&dir, "cap-2", "other").unwrap(), b"png-c");
 
         // Deleting a capture takes its pieces with it, and leaves others alone.

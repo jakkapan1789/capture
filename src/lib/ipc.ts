@@ -102,6 +102,12 @@ export const appInfo = () => invoke<AppInfo>("app_info");
  */
 export const thirdPartyNotices = () => invoke<string>("third_party_notices");
 
+/**
+ * Absolute path of the folder deleted captures are moved into. Created if
+ * missing, so it can always be revealed.
+ */
+export const deletedFolderPath = () => invoke<string>("deleted_folder_path");
+
 /** Absolute path of a capture's PNG, for revealing it in the file manager. */
 export const captureFilePath = (id: string) =>
   invoke<string>("capture_file_path", { id });
@@ -232,7 +238,8 @@ export const countCapturesBefore = (cutoff: number | null) =>
   invoke<number>("count_captures_before", { cutoff });
 
 /**
- * Delete every capture taken before `cutoff`; `null` clears the gallery.
+ * Delete every capture taken before `cutoff`; `null` clears the gallery. Like
+ * every delete, this moves the files into the Deleted folder.
  *
  * The selection happens in Rust because the frontend only holds the captures it
  * was sent - filtering those would make "everything" mean "the ones on screen".

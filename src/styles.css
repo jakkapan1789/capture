@@ -851,6 +851,11 @@ button {
   margin-top: 10px;
 }
 
+/* A row after another row's buttons still needs the gap rows have between them. */
+.setting-actions + .setting {
+  margin-top: 18px;
+}
+
 /* A tool the platform cannot run: visible, so its absence is explained by a
    tooltip rather than by the button silently not being there. */
 .seg-btn:disabled {
