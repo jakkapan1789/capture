@@ -50,7 +50,7 @@ import { loadImageFromBlob } from "./lib/images";
 import type { Annotation } from "./lib/types";
 import RegionOverlay from "./overlay/RegionOverlay";
 import ScrollOutline from "./overlay/ScrollOutline";
-import SettingsDialog from "./settings/SettingsDialog";
+import SettingsPage from "./settings/SettingsPage";
 
 /** Every window loads the same bundle; the label decides which app it gets. */
 const OVERLAY_LABEL = "region-overlay";
@@ -111,13 +111,10 @@ function CaptureApp() {
   /** Whether the all-captures grid is showing in place of the editor. */
   const [viewAll, setViewAll] = useState(false);
   /**
-   * Whether About is open, and whether Settings is waiting behind it.
-   *
-   * Reached from Settings it should hand back to Settings; reached from the
-   * application menu there is nothing behind it, and the dialog offers Close
-   * instead of a Back button that would open something the user never opened.
+   * Whether About is open. Opened from Settings it sits over the Settings page,
+   * which stays open underneath, so closing it returns there by itself.
    */
-  const [about, setAbout] = useState<null | "standalone" | "from-settings">(null);
+  const [about, setAbout] = useState(false);
   const [permissionOpen, setPermissionOpen] = useState(false);
   const [clipboard, setClipboard] = useState<ObjectClipboard>({
     annotations: [],
@@ -334,7 +331,7 @@ function CaptureApp() {
   }, [flash, refresh]);
 
   useEffect(() => {
-    const unlisten = listen(MENU_ABOUT, () => setAbout("standalone"));
+    const unlisten = listen(MENU_ABOUT, () => setAbout(true));
     return () => {
       void unlisten.then((off) => off());
     };
@@ -628,29 +625,17 @@ function CaptureApp() {
       </div>
 
       {settingsOpen && (
-        <SettingsDialog
+        <SettingsPage
           onClose={() => setSettingsOpen(false)}
+          covered={about}
           onSettingsChange={setSettings}
           onCaptureFolderChange={changeCaptureFolder}
-          onShowAbout={() => {
-            setSettingsOpen(false);
-            setAbout("from-settings");
-          }}
+          onShowAbout={() => setAbout(true)}
         />
       )}
 
       {about && (
-        <AboutDialog
-          onClose={() => setAbout(null)}
-          onBack={
-            about === "from-settings"
-              ? () => {
-                  setAbout(null);
-                  setSettingsOpen(true);
-                }
-              : undefined
-          }
-        />
+        <AboutDialog onClose={() => setAbout(false)} />
       )}
 
       {permissionOpen && <PermissionDialog onClose={() => setPermissionOpen(false)} />}

@@ -812,6 +812,86 @@ button {
   border-color: var(--blue);
 }
 
+/* ---------- settings page ----------
+
+   Settings is a page, not a dialog - the Snipping Tool layout: it fills the
+   window, a back arrow leads out, and each group is a card down a centred
+   column. Fixed over the app rather than in its place, so the editor stays
+   mounted underneath with its undo history; below `.modal-backdrop` (60) so
+   About, opened from here, still lands on top. */
+.settings-page {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.settings-page-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: var(--toolbar-height);
+  flex-shrink: 0;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.settings-page-header h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.settings-back {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.settings-back:hover:not(:disabled) {
+  background: var(--panel-2);
+}
+
+.settings-back:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.settings-page-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  /* A readable column, centred: rows stretched across a maximised window put
+     the label and its control a whole screen apart. */
+  padding: 24px max(24px, calc((100% - 680px) / 2)) 32px;
+}
+
+.settings-page .setting-group {
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+
+/* Cards are separated by space, so the divider the dialog drew between
+   groups would only double up on the card's own border. */
+.settings-page .setting-group + .setting-group {
+  margin-top: 14px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
 /* ---------- settings groups ---------- */
 
 /* A settings page is a list of named groups, so a new preference has an obvious
@@ -880,6 +960,11 @@ button {
   border: 1px solid var(--line);
   background: #131418;
   cursor: pointer;
+}
+
+/* Animated only once the user has clicked it - see `Toggle`. A value that
+   arrives from loading is the switch's starting position, not a change. */
+.toggle.animated {
   transition: background 120ms ease, border-color 120ms ease;
 }
 
@@ -911,6 +996,9 @@ button {
   border-radius: 50%;
   background: #d6d8de;
   transform: translateY(-50%);
+}
+
+.toggle.animated .toggle-knob {
   transition: transform 120ms ease, background 120ms ease;
 }
 
@@ -920,8 +1008,8 @@ button {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .toggle,
-  .toggle-knob {
+  .toggle.animated,
+  .toggle.animated .toggle-knob {
     transition: none;
   }
 }
