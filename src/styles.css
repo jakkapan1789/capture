@@ -221,6 +221,142 @@ button {
   box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35);
 }
 
+/* Favourites. The star fills in when the current colour is one of them. */
+.color-fav-toggle.active {
+  color: #f5c542;
+}
+
+.color-fav-toggle.active svg path {
+  fill: currentColor;
+}
+
+.color-favorites {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Smaller than the current-colour well beside them: these are choices, that
+   one is the state. */
+.color-swatch {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  cursor: pointer;
+}
+
+.color-swatch:hover {
+  border-color: rgba(255, 255, 255, 0.6);
+}
+
+.color-swatch.selected {
+  outline: 2px solid var(--text);
+  outline-offset: 1px;
+}
+
+.color-swatch:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+/* "+N": how many more there are, which is the one thing worth knowing before
+   opening the grid. Same height as a swatch, so the row stays one line. */
+.color-more {
+  min-width: 26px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.color-more:hover,
+.color-more.open {
+  color: var(--text);
+  border-color: #4a515e;
+}
+
+/* The full list. Same shell as the shape menu, from the same hook. */
+.color-popover {
+  position: fixed;
+  transform: translateX(-50%);
+  z-index: 60;
+  width: 264px;
+  padding: 10px;
+  border-radius: 12px;
+  background: #202227;
+  border: 1px solid var(--line);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+}
+
+.color-popover-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+.color-popover-header span {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Eight to a row: thirty-two favourites are four rows, so the grid never
+   needs to scroll. */
+.color-popover-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 6px;
+}
+
+.color-popover-cell {
+  position: relative;
+  display: flex;
+}
+
+.color-swatch.large {
+  width: 24px;
+  height: 24px;
+}
+
+/* Removing without having to know about right-click. Shown on hover only, so
+   the grid reads as colours rather than as a list of delete buttons. */
+.color-remove {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: #2b2e35;
+  color: var(--text);
+  font-size: 11px;
+  line-height: 11px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 100ms ease;
+}
+
+.color-popover-cell:hover .color-remove,
+.color-remove:focus-visible {
+  opacity: 1;
+}
+
+.color-popover-hint {
+  margin: 10px 0 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+
 /* The picker. A rainbow well rather than an icon, so it reads as "colour"
    without a label; the native input sits invisibly on top of it. */
 .color-pick {

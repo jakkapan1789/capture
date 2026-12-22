@@ -56,6 +56,8 @@ export interface SettingsView {
   captureFolder: string;
   /** Whether that is the default library folder rather than one the user chose. */
   captureFolderIsDefault: boolean;
+  /** Colours kept to hand in the editor, as `#rrggbb`, in display order. */
+  favoriteColors: string[];
 }
 
 /**
@@ -70,6 +72,8 @@ export interface SettingsView {
 export interface PreferencesPatch {
   autoCopyToClipboard?: boolean;
   keepDays?: number | null;
+  /** The whole list, replacing the stored one. Cleaned and capped in Rust. */
+  favoriteColors?: string[];
 }
 
 export const CAPTURE_CREATED = "capture://created";

@@ -206,6 +206,9 @@ interface Props {
   /** Copied objects, owned by the app so they outlive a capture switch. */
   clipboard: ObjectClipboard;
   onClipboardChange: (clipboard: ObjectClipboard) => void;
+  /** The user's saved colours, shown beside the colour picker. */
+  favoriteColors: string[];
+  onFavoriteColorsChange: (colors: string[]) => void;
 }
 
 interface Draft {
@@ -265,6 +268,8 @@ export default function Editor({
   actions,
   clipboard,
   onClipboardChange,
+  favoriteColors,
+  onFavoriteColorsChange,
 }: Props) {
   const {
     annotations,
@@ -2022,6 +2027,8 @@ export default function Editor({
         showColor={showColor}
         color={activeColor}
         onColorChange={applyColor}
+        favoriteColors={favoriteColors}
+        onFavoriteColorsChange={onFavoriteColorsChange}
         showFontSize={showFontSize}
         fontSize={activeFontSize}
         onFontSizeChange={applyFontSize}

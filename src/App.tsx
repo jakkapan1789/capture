@@ -45,6 +45,7 @@ import {
   setCaptureFolder,
   type CaptureMeta,
   type SettingsView,
+  updatePreferences,
 } from "./lib/ipc";
 import { loadImageFromBlob } from "./lib/images";
 import type { Annotation } from "./lib/types";
@@ -143,6 +144,22 @@ function CaptureApp() {
     void getSettings()
       .then(setSettings)
       .catch((error) => console.error("could not read settings", error));
+  }, []);
+
+  /**
+   * Replace the favourite colours. Applied on screen at once and then saved;
+   * the saved view comes back cleaned, so it is what the toolbar ends up
+   * showing. A failed save puts the list back as it was.
+   */
+  const changeFavoriteColors = useCallback(async (colors: string[]) => {
+    const before = settingsRef.current;
+    setSettings((current) => (current ? { ...current, favoriteColors: colors } : current));
+    try {
+      setSettings(await updatePreferences({ favoriteColors: colors }));
+    } catch (error) {
+      console.error("could not save favourite colours", error);
+      setSettings(before);
+    }
   }, []);
 
   const flash = useCallback((message: string) => {
@@ -605,6 +622,8 @@ function CaptureApp() {
             actions={captureActions}
             clipboard={clipboard}
             onClipboardChange={setClipboard}
+            favoriteColors={settings?.favoriteColors ?? []}
+            onFavoriteColorsChange={(colors) => void changeFavoriteColors(colors)}
           />
           </Suspense>
         ) : (

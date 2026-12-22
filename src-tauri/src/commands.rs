@@ -149,6 +149,7 @@ pub struct SettingsView {
     pub capture_folder: String,
     /// Whether that is the default library folder rather than one the user chose.
     pub capture_folder_is_default: bool,
+    pub favorite_colors: Vec<String>,
 }
 
 /// `anyhow` errors do not implement `Serialize`, and the frontend only ever shows
@@ -1556,10 +1557,12 @@ fn view<R: Runtime>(app: &AppHandle<R>, settings: &Settings) -> SettingsView {
         default_hotkey: settings::DEFAULT_HOTKEY.to_string(),
         auto_copy_to_clipboard: settings.auto_copy_to_clipboard,
         keep_days: settings.keep_days,
+        favorite_colors: settings.favorite_colors.clone(),
     }
 }
 
-/// Delete captures older than the retention window, once, at startup.
+/// Move captures older than the retention window into the Deleted folder, once,
+/// at startup.
 ///
 /// Startup rather than on a timer: a sweep that fired while the app was open
 /// could delete the capture being edited out from under the editor, and nothing
