@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-import { BackIcon, CrabMark } from "../lib/icons";
+import { CrabMark } from "../lib/icons";
 import { appInfo, thirdPartyNotices, type AppInfo } from "../lib/ipc";
 
 const AUTHOR = "Jakkapan Pakeerat";
@@ -39,18 +39,15 @@ const OS_NAMES: Record<string, string> = {
 };
 
 interface Props {
-  onClose: () => void;
   /**
-   * Return to whatever opened this, when there is something to return to.
-   *
-   * Present when About was reached from Settings, absent when it came from the
-   * application menu - there is no settings dialog behind it then, and a Back
-   * button that dumped you somewhere you had not been would be a lie.
+   * Close About. Always Close, never Back, wherever it was opened from: the
+   * Settings page stays open underneath it, so closing already lands the user
+   * back there.
    */
-  onBack?: () => void;
+  onClose: () => void;
 }
 
-export default function AboutDialog({ onClose, onBack }: Props) {
+export default function AboutDialog({ onClose }: Props) {
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [notices, setNotices] = useState(false);
   /**
@@ -79,13 +76,11 @@ export default function AboutDialog({ onClose, onBack }: Props) {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      // Escape follows the same path as the footer button, so it never skips
-      // a step the user would expect to land on.
-      if (event.key === "Escape") (onBack ?? onClose)();
+      if (event.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose, onBack]);
+  }, [onClose]);
 
   const platform = info
     ? `${OS_NAMES[info.os] ?? info.os} ${info.arch} · Tauri ${info.tauriVersion}`
@@ -170,16 +165,9 @@ export default function AboutDialog({ onClose, onBack }: Props) {
         {/* One right-aligned action. The author is credited in "Made by" above,
             so the copyright line that used to sit here was saying it twice. */}
         <footer className="modal-footer">
-          {onBack ? (
-            <button type="button" className="btn" onClick={onBack}>
-              <BackIcon size={15} />
-              Back
-            </button>
-          ) : (
-            <button type="button" className="btn" onClick={onClose}>
-              Close
-            </button>
-          )}
+          <button type="button" className="btn" onClick={onClose}>
+            Close
+          </button>
         </footer>
       </div>
     </div>

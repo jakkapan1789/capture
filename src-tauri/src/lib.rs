@@ -59,7 +59,7 @@ pub fn run() {
                 .expect("settings mutex poisoned during setup") = stored;
 
             // Retention housekeeping, off the main thread: it scans the gallery
-            // directory and may hand a batch of files to the Shell's trash, and
+            // directory and may move a batch of files into the Deleted folder, and
             // neither belongs on the thread that is trying to draw the window.
             // It runs after the settings are in place, because it reads them.
             let sweep = handle.clone();
@@ -138,6 +138,7 @@ pub fn run() {
             commands::count_captures_before,
             commands::delete_captures_before,
             commands::capture_file_path,
+            commands::deleted_folder_path,
             commands::screen_permission_granted,
             commands::text_recognition_available,
             commands::recognize_text,

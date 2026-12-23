@@ -14,7 +14,7 @@
 //!
 //! # What a real page does to this
 //!
-//! Four things break a naive version, and none is the one you would guess.
+//! Several things break a naive version, and none is the one you would guess.
 //!
 //! **Rows that repeat carry no position.** A solid header, or the white space
 //! either side of a paragraph, is a run of identical rows - and a run of
@@ -43,6 +43,27 @@
 //! the pixels alone, and the guard against picking one of them is only as good
 //! as the distance searched. Searching a different distance per band silently
 //! defeats it - see `pass`.
+//!
+//! **Part of the region may not scroll at all.** A documentation page's sticky
+//! sidebars, the table of contents beside an article, a mail client's folder
+//! pane and message list beside the reading pane, a scrollbar. Rows are
+//! matched whole, and a row that is half still pane and half page exists in no
+//! other frame - recorded off MDN, half the frames were lost to it. Matching
+//! runs on the columns that moved first (`moving_columns`), and the finished
+//! image is cropped to the columns that carried the scroll (`kept_columns`),
+//! or the still pane comes out repeated in slices down its side.
+//!
+//! **A header that sticks partway through is a band that lies.** In the frame
+//! where it sticks it was still scrolling in the previous one, so it lines up
+//! at the distance it travelled, not the distance the page moved. Bands vote
+//! rather than the first one deciding - see `pass`.
+//!
+//! **The end of a page bounces.** Moving back up is recognised and measured
+//! from the frame the page left, or settling back down appends rows twice -
+//! see `moved_back`.
+//!
+//! These were found by recording real pages and replaying them - see
+//! `replay_recorded_frames`, which is how the next one should be found too.
 //!
 //! # When the bytes do not match
 //!
@@ -183,6 +204,14 @@ pub struct Stitcher {
     /// image instead of every time the page moves. It starts at the full frame
     /// height, since nothing is known to be pinned until a match has shown it.
     cut: u32,
+    /// How many of the frames joined on by their scrolling columns alone each
+    /// column was seen carrying scrolling content in, and how many such frames
+    /// there were. What `finish` crops to - see `kept_columns`.
+    scrolled_in: Vec<u32>,
+    narrow_joins: u32,
+    /// Whether some frame was joined on across the whole width - in which case
+    /// every column scrolled and there is nothing to crop.
+    joined_whole: bool,
 }
 
 fn row_bytes(image: &RgbaImage, y: u32) -> &[u8] {
@@ -205,8 +234,18 @@ fn rows_equal(a: &RgbaImage, ay: u32, b: &RgbaImage, by: u32) -> bool {
 fn hash_rows(image: &RgbaImage) -> Vec<u64> {
     (0..image.height())
         .map(|y| {
+            // Eight bytes a step rather than one: the hash is run over every
+            // row of up to three frames per grab, and a byte at a time it was
+            // most of what a frame cost. Its quality matters little - a band
+            // is only ever accepted after its bytes have been compared.
+            let row = row_bytes(image, y);
+            let mut words = row.chunks_exact(8);
             let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-            for &byte in row_bytes(image, y) {
+            for word in &mut words {
+                hash ^= u64::from_le_bytes(word.try_into().expect("an eight-byte chunk"));
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29);
+            }
+            for &byte in words.remainder() {
                 hash ^= u64::from(byte);
                 hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
@@ -320,6 +359,83 @@ impl Candidate {
     }
 }
 
+/// How far a channel may move and the pixel still count as standing still, when
+/// sorting columns into those that scroll and those that do not. Generous, so an
+/// application that redraws its antialiasing on every frame still has panes that
+/// read as still.
+const IN_PLACE_TOLERANCE: u8 = 32;
+
+/// Share of a column's rows, in tenths, that must have changed for it to count
+/// as scrolling. A sticky table of contents lighting up the current heading, or
+/// a scrollbar thumb sliding, changes a few rows of its columns - not this many.
+const MOVING_TENTHS: u32 = 1;
+
+/// A column carried the scroll in a frame if at least one row in this many did
+/// - see `Stitcher::joined_by`.
+const CARRIED_EVIDENCE: u32 = 200;
+
+/// Fewest scrolling columns worth matching on alone, as a share of the width.
+/// Fewer than that is a caret or a small animation, not a pane.
+const MIN_MOVING_SHARE: usize = 50;
+
+/// The columns that changed between two frames, or `None` to match on all of
+/// them.
+///
+/// **Rows are matched whole, so anything in the region that does not scroll
+/// stops them matching.** A web page's sticky sidebars, the table of contents
+/// beside an article, a mail client's folder pane and message list next to the
+/// reading pane, a scrollbar: each sits still while the content beside it moves,
+/// so row `y` of one frame is the content's row `y + shift` *joined to* the
+/// sidebar's row `y` - which exists nowhere in the previous frame. Only rows
+/// where the sidebar happens to be blank at both heights ever matched. Recorded
+/// off MDN, half of all frames were lost to this.
+///
+/// Columns that stand still are left out of the match instead. They carry no
+/// information about the scroll anyway: their only possible offset is zero.
+/// `None` when every column changed, which is the ordinary case and needs no
+/// copy, and when too few did to be a pane rather than a blinking caret.
+fn moving_columns(was: &RgbaImage, now: &RgbaImage) -> Option<Vec<u32>> {
+    let width = now.width() as usize;
+    let mut changed = vec![0u32; width];
+    for y in 0..now.height() {
+        let (a, b) = (row_bytes(was, y), row_bytes(now, y));
+        if a == b {
+            continue;
+        }
+        for ((count, p), q) in changed.iter_mut().zip(a.chunks_exact(4)).zip(b.chunks_exact(4)) {
+            // Most pixels of a changed row are still identical; say so cheaply.
+            if p != q && p[..3].iter().zip(&q[..3]).any(|(p, q)| p.abs_diff(*q) > IN_PLACE_TOLERANCE) {
+                *count += 1;
+            }
+        }
+    }
+
+    let threshold = now.height() * MOVING_TENTHS / 10;
+    let moving: Vec<u32> = (0..width as u32)
+        .filter(|&x| changed[x as usize] > threshold)
+        .collect();
+
+    if moving.len() == width || moving.len() * MIN_MOVING_SHARE < width {
+        None
+    } else {
+        Some(moving)
+    }
+}
+
+/// `image` with only `columns` kept, in order.
+fn narrow(image: &RgbaImage, columns: &[u32]) -> RgbaImage {
+    let mut buffer = Vec::with_capacity(columns.len() * image.height() as usize * 4);
+    for y in 0..image.height() {
+        let row = row_bytes(image, y);
+        for &x in columns {
+            let x = x as usize * 4;
+            buffer.extend_from_slice(&row[x..x + 4]);
+        }
+    }
+    RgbaImage::from_raw(columns.len() as u32, image.height(), buffer)
+        .expect("a narrowed frame is exactly its columns by its rows")
+}
+
 impl Stitcher {
     pub fn new(first: RgbaImage) -> Result<Self> {
         if first.width() == 0 || first.height() == 0 {
@@ -338,6 +454,9 @@ impl Stitcher {
             previous_profiles: None,
             diagnosis: Diagnosis::Exact,
             cut: first.height(),
+            scrolled_in: vec![0; first.width() as usize],
+            narrow_joins: 0,
+            joined_whole: false,
             previous: first,
         })
     }
@@ -373,16 +492,49 @@ impl Stitcher {
             ));
         }
 
+        // Identical frames are the ordinary case both before the user has
+        // started scrolling and after the page will go no further.
+        if frame.as_raw() == self.previous.as_raw() {
+            return Ok(Advance::Unchanged);
+        }
+
         let hashes = hash_rows(&frame);
 
-        let Some((at, shift)) = self.find_shift(&frame, &hashes) else {
-            // Identical frames are the ordinary case both before the user has
-            // started scrolling and after the page will go no further.
-            if hashes == self.previous_hashes && self.frames_identical(&frame) {
-                self.adopt(frame, hashes);
-                return Ok(Advance::Unchanged);
-            }
+        // Matched on the columns that scroll first, when part of the region does
+        // not - see `moving_columns`. Exact and verified byte for byte, so it is
+        // as trustworthy as the full-width match below; it only gets to answer
+        // more often.
+        let columns = moving_columns(&self.previous, &frame);
+        if let Some(columns) = &columns {
+            let was = narrow(&self.previous, columns);
+            let now = narrow(&frame, columns);
+            let (was_hashes, now_hashes) = (hash_rows(&was), hash_rows(&now));
+            if let Some((at, shift)) = self.find_shift(&was, &was_hashes, &now, &now_hashes) {
+                let scroll_end = self.scroll_end(at, shift, |now, then| {
+                    now_hashes[now as usize] == was_hashes[then as usize]
+                });
+                self.take_new_rows(&frame, scroll_end, shift);
+                self.joined_by(&frame, shift);
 
+                self.diagnosis = Diagnosis::Exact;
+                self.adopt(frame, hashes);
+                return Ok(Advance::Added(shift));
+            }
+            if self.find_shift(&now, &now_hashes, &was, &was_hashes).is_some() {
+                return Ok(self.moved_back());
+            }
+        }
+
+        let found = self.find_shift(&self.previous, &self.previous_hashes, &frame, &hashes);
+        if found.is_none()
+            && self
+                .find_shift(&frame, &hashes, &self.previous, &self.previous_hashes)
+                .is_some()
+        {
+            return Ok(self.moved_back());
+        }
+
+        let Some((at, shift)) = found else {
             // Exact matching is out of answers. An application that redraws as
             // it scrolls still has one, in the rows' profiles.
             let profiles = mark_rows::<PROFILE_SEGMENTS>(&frame);
@@ -391,7 +543,20 @@ impl Stitcher {
                 .take()
                 .unwrap_or_else(|| mark_rows::<PROFILE_SEGMENTS>(&self.previous));
 
-            match self.find_redrawn_shift(&profiles, &was) {
+            let mut redraw = self.find_redrawn_shift(&profiles, &was);
+
+            // The same again on the scrolling columns alone. Full width first,
+            // because that is what decided every redrawn frame before columns
+            // were looked at; this is only for the frames it cannot place.
+            let mut narrowed = None;
+            if let (Redraw::Unknown, Some(columns)) = (&redraw, &columns) {
+                let now = mark_rows::<PROFILE_SEGMENTS>(&narrow(&frame, columns));
+                let then = mark_rows::<PROFILE_SEGMENTS>(&narrow(&self.previous, columns));
+                redraw = self.find_redrawn_shift(&now, &then);
+                narrowed = Some((now, then));
+            }
+
+            match redraw {
                 Redraw::Still => {
                     // The previous frame stays the reference rather than this
                     // one. A page creeping a pixel at a time - the tail of a
@@ -403,10 +568,15 @@ impl Stitcher {
                     return Ok(Advance::Unchanged);
                 }
                 Redraw::Moved { at, shift } => {
-                    let scroll_end = self.scroll_end(at, shift, |now, then| {
-                        profiles_alike(&profiles[now as usize], &was[then as usize])
+                    let (now, then) = narrowed.as_ref().map_or((&profiles, &was), |(now, then)| (now, then));
+                    let scroll_end = self.scroll_end(at, shift, |y, from| {
+                        profiles_alike(&now[y as usize], &then[from as usize])
                     });
                     self.take_new_rows(&frame, scroll_end, shift);
+                    match (&narrowed, &columns) {
+                        (Some(_), Some(_)) => self.joined_by(&frame, shift),
+                        _ => self.joined_whole = true,
+                    }
 
                     self.diagnosis = Diagnosis::Redrawn;
                     self.adopt(frame, hashes);
@@ -433,10 +603,112 @@ impl Stitcher {
             hashes[now as usize] == self.previous_hashes[then as usize]
         });
         self.take_new_rows(&frame, scroll_end, shift);
+        self.joined_whole = true;
 
         self.diagnosis = Diagnosis::Exact;
         self.adopt(frame, hashes);
         Ok(Advance::Added(shift))
+    }
+
+    /// Note which columns carried the scroll, for a frame joined on by its
+    /// scrolling columns alone. Called before the frame is adopted.
+    ///
+    /// A column carries the scroll where its pixels changed in place *and* are
+    /// found again exactly `shift` rows further down the previous frame - the
+    /// content moved, by as much as the page did. That is a stricter question
+    /// than whether the column changed at all, and the difference is the point:
+    /// a sticky table of contents lighting up the next heading changes, and so
+    /// does a scrollbar whose thumb slides, but neither moves *by the scroll*.
+    fn joined_by(&mut self, frame: &RgbaImage, shift: u32) {
+        let alike = |p: &[u8], q: &[u8]| {
+            p == q || p[..3].iter().zip(&q[..3]).all(|(p, q)| p.abs_diff(*q) <= IN_PLACE_TOLERANCE)
+        };
+
+        let mut carried = vec![0u32; self.width as usize];
+        for y in 0..self.frame_height - shift {
+            let (now, still, moved) = (
+                row_bytes(frame, y),
+                row_bytes(&self.previous, y),
+                row_bytes(&self.previous, y + shift),
+            );
+            if now == still {
+                continue;
+            }
+            let pixels = now.chunks_exact(4).zip(still.chunks_exact(4)).zip(moved.chunks_exact(4));
+            for (count, ((pixel, still), moved)) in carried.iter_mut().zip(pixels) {
+                if !alike(pixel, still) && alike(pixel, moved) {
+                    *count += 1;
+                }
+            }
+        }
+
+        let enough = (self.frame_height / CARRIED_EVIDENCE).max(1);
+        for (x, count) in carried.into_iter().enumerate() {
+            if count >= enough {
+                self.scrolled_in[x] += 1;
+            }
+        }
+        self.narrow_joins += 1;
+    }
+
+    /// The columns the finished image keeps, as a range.
+    ///
+    /// Everything, unless every frame was joined on by its scrolling columns
+    /// alone. Then the columns either side of them never moved, and appending a
+    /// frame's new rows appended *their* rows too: a sticky sidebar came out
+    /// repeated in slices all the way down the picture beside the content it was
+    /// next to, and a scrollbar came out as a column of thumbs. Those columns are
+    /// cropped away, so the picture is what scrolled.
+    ///
+    /// A column counts as scrolling if it carried the scroll in at least a
+    /// quarter of those frames, not in any one of them. A page settling in - a
+    /// banner scrolling away before the sticky parts stick - really does move
+    /// the sidebars by the scroll for a frame or two, and taking the widest
+    /// extent ever seen kept them. Not half, or more: the far side of a column
+    /// of text only has something in it when a long line passes, and cropping
+    /// there cut words off - recorded off Wikipedia.
+    ///
+    /// Widened over plain columns either side - the margin of a page is blank,
+    /// so it never registers as scrolling, but cropping hard against the text
+    /// would look cut off. It stops at the first column with anything in it,
+    /// which is where a sidebar or scrollbar begins.
+    fn kept_columns(&self) -> std::ops::Range<u32> {
+        if self.joined_whole || self.narrow_joins == 0 {
+            return 0..self.width;
+        }
+        let mostly = |x: &u32| self.scrolled_in[*x as usize] * 4 >= self.narrow_joins;
+        let (Some(mut left), Some(mut right)) =
+            ((0..self.width).find(mostly), (0..self.width).rev().find(mostly))
+        else {
+            return 0..self.width;
+        };
+
+        let plain = |x: u32| {
+            let first = *self.previous.get_pixel(x, 0);
+            (0..self.frame_height).all(|y| *self.previous.get_pixel(x, y) == first)
+        };
+        while left > 0 && plain(left - 1) {
+            left -= 1;
+        }
+        while right + 1 < self.width && plain(right + 1) {
+            right += 1;
+        }
+        left..right + 1
+    }
+
+    /// The page moved back up, by less than a frame.
+    ///
+    /// Nothing is added, and - the point of telling this apart from a frame that
+    /// could not be placed - the previous frame stays the one the next is
+    /// measured against. The end of a page bounces: the browser overshoots and
+    /// settles a pixel or two back. Treated as a break, the bounced frame became
+    /// the reference, so settling back down was read as new content and the
+    /// same rows were appended again, every bounce. Measured against the frame
+    /// the page left, settling back is simply the same picture again, and a user
+    /// scrolling up to look at something and back down loses nothing either.
+    fn moved_back(&mut self) -> Advance {
+        self.diagnosis = Diagnosis::Exact;
+        Advance::Unchanged
     }
 
     /// Why no offset was found, asked only once none was.
@@ -481,13 +753,16 @@ impl Stitcher {
             self.rows.push(row_bytes(&self.previous, y).to_vec());
         }
 
+        let kept = self.kept_columns();
+        let bytes = kept.start as usize * 4..kept.end as usize * 4;
+
         let height = self.rows.len() as u32;
-        let mut buffer = Vec::with_capacity(self.rows.len() * self.width as usize * 4);
+        let mut buffer = Vec::with_capacity(self.rows.len() * bytes.len());
         for row in self.rows {
-            buffer.extend_from_slice(&row);
+            buffer.extend_from_slice(&row[bytes.clone()]);
         }
 
-        RgbaImage::from_raw(self.width, height, buffer)
+        RgbaImage::from_raw(kept.len() as u32, height, buffer)
             .ok_or_else(|| anyhow!("the stitched image did not fit its own dimensions"))
     }
 
@@ -497,10 +772,6 @@ impl Stitcher {
         self.previous = frame;
         self.previous_hashes = hashes;
         self.previous_profiles = None;
-    }
-
-    fn frames_identical(&self, frame: &RgbaImage) -> bool {
-        (0..self.frame_height).all(|y| rows_equal(&self.previous, y, frame, y))
     }
 
     /// Where the scrolling area stops, read off the match that was just found.
@@ -605,7 +876,17 @@ impl Stitcher {
     ///
     /// That last rule is only as good as the distance searched, which is what
     /// `pass` exists to keep honest - see there.
-    fn find_shift(&self, frame: &RgbaImage, hashes: &[u64]) -> Option<(u32, u32)> {
+    ///
+    /// `was` and `was_hashes` are the frame being measured against. Usually the
+    /// previous frame as it is, but they may be both frames cut down to the
+    /// columns that scroll - see `moving_columns`.
+    fn find_shift(
+        &self,
+        was: &RgbaImage,
+        was_hashes: &[u64],
+        frame: &RgbaImage,
+        hashes: &[u64],
+    ) -> Option<(u32, u32)> {
         let band = MATCH_BAND.min(self.frame_height);
         if self.frame_height <= band {
             return None;
@@ -619,7 +900,9 @@ impl Stitcher {
         // scroll of nearly a whole frame is still measurable. Reach only matters
         // when the earlier passes found nothing to go on, so it comes last.
         for last_at in [span / 4, span / 2, 0] {
-            if let Some(found) = self.pass(frame, hashes, band, last_at, span - last_at) {
+            if let Some(found) =
+                self.pass(was, was_hashes, frame, hashes, band, last_at, span - last_at)
+            {
                 return Some(found);
             }
         }
@@ -730,15 +1013,18 @@ impl Stitcher {
     /// row pitch. Nothing reported this. The picture came out mis-joined and
     /// short, with every frame claiming success.
     ///
-    /// So one distance for the whole sweep, and the offsets the bands agree on
-    /// are intersected rather than taken from whichever band spoke first. A page
-    /// that really does repeat leaves more than one survivor and is reported as a
-    /// break, which is the honest answer: nothing in the pixels distinguishes the
-    /// offsets, so there is nothing to choose between them. A page whose rows
-    /// merely *look* alike - a real mail list, where every subject differs -
-    /// leaves exactly one, and is stitched correctly.
+    /// So one distance for the whole sweep, and every band's offsets are counted
+    /// rather than taken from whichever band spoke first. A page that really does
+    /// repeat has no offset ahead of the others and is reported as a break, which
+    /// is the honest answer: nothing in the pixels distinguishes the offsets, so
+    /// there is nothing to choose between them. A page whose rows merely *look*
+    /// alike - a real mail list, where every subject differs - has one offset far
+    /// ahead, and is stitched correctly.
+    #[allow(clippy::too_many_arguments)]
     fn pass(
         &self,
+        was: &RgbaImage,
+        was_hashes: &[u64],
         frame: &RgbaImage,
         hashes: &[u64],
         band: u32,
@@ -751,15 +1037,16 @@ impl Stitcher {
 
         let row = |index: u32| index as usize;
 
-        // The band a surviving offset was first measured at. `scroll_end` needs a
-        // row known to be inside the scrolling area, and this is one.
-        let mut anchor = None;
-        let mut agreed: Vec<u32> = Vec::new();
+        // Every offset any band lines up at: how many bands line up there, and
+        // the first of them. `scroll_end` needs a row known to be inside the
+        // scrolling area, and that band is one.
+        let mut tally: std::collections::HashMap<u32, (usize, u32)> =
+            std::collections::HashMap::new();
 
         // Every third row: the band is far wider than the step, so this cannot
         // step over a usable stretch, and it keeps the scan cheap on a tall frame.
         for at in (0..=last_at).step_by(3) {
-            let pinned = (0..band).all(|r| hashes[row(at + r)] == self.previous_hashes[row(at + r)]);
+            let pinned = (0..band).all(|r| hashes[row(at + r)] == was_hashes[row(at + r)]);
             if pinned {
                 continue;
             }
@@ -771,45 +1058,39 @@ impl Stitcher {
                 continue;
             }
 
-            let matches: Vec<u32> = (1..=limit)
-                .filter(|&shift| {
-                    (0..band)
-                        .all(|r| self.previous_hashes[row(at + shift + r)] == hashes[row(at + r)])
-                })
-                .collect();
-
-            // A band that matches nowhere is the straddling case, and says
-            // nothing about the offset either way - intersecting it in would
-            // wipe out what the other bands do know.
-            if matches.is_empty() {
-                continue;
-            }
-
-            if anchor.is_none() {
-                anchor = Some(at);
-                agreed = matches;
-                continue;
-            }
-
-            agreed.retain(|shift| matches.contains(shift));
-            if agreed.is_empty() {
-                // Two bands of the same frame that cannot both be right. Whatever
-                // this frame is, it is not this frame scrolled.
-                return None;
-            }
-            if agreed.len() == 1 {
-                break;
+            // A band that matches nowhere is the straddling case, or the page
+            // moved further than this pass looks; it votes for nothing.
+            for shift in (1..=limit).filter(|&shift| {
+                (0..band).all(|r| was_hashes[row(at + shift + r)] == hashes[row(at + r)])
+            }) {
+                tally.entry(shift).or_insert((0, at)).0 += 1;
             }
         }
 
-        let at = anchor?;
-        let [shift] = agreed[..] else {
+        // The offset most bands agree on, and only if it wins clearly.
+        //
+        // This was an intersection, taking the first band that spoke as the
+        // anchor and stopping as soon as one offset survived - which let a single
+        // band decide the frame. A header that *becomes* sticky is exactly such a
+        // band: in the previous frame it was still scrolling, further down, so it
+        // matches there, at how far it travelled before it stuck rather than how
+        // far the page moved. It sits at the top, so it was asked first. Recorded
+        // off GitHub, that dropped a heading and a paragraph from the middle of
+        // the README while every frame reported success.
+        //
+        // Counted instead, it is a few bands against the whole page. A page that
+        // truly repeats still decides nothing: every band lines up at every
+        // multiple of the row pitch, so no offset outnumbers the others.
+        let mut ranked: Vec<(u32, (usize, u32))> = tally.into_iter().collect();
+        ranked.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(&b.0)));
+        let (shift, (votes, at)) = *ranked.first()?;
+        let runner_up = ranked.get(1).map_or(0, |(_, (votes, _))| *votes);
+        if votes < 2 * runner_up {
             return None;
-        };
-
-        // Hashes narrowed it to one offset; the bytes decide it.
+        }
+        // Hashes chose the offset; the bytes confirm it.
         (0..band)
-            .all(|r| rows_equal(&self.previous, at + shift + r, frame, at + r))
+            .all(|r| rows_equal(was, at + shift + r, frame, at + r))
             .then_some((at, shift))
     }
 }
@@ -817,6 +1098,61 @@ impl Stitcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Replay frames recorded from a real application, in name order.
+    ///
+    /// `SCROLL_FRAMES=<dir> cargo test --lib replay_recorded_frames -- --ignored
+    /// --nocapture` prints what every frame did and writes the stitched result
+    /// to `<dir>/stitched.png`. Synthetic pages only ever fail the ways their
+    /// author thought of; this is how a failure on a real page is reproduced.
+    #[test]
+    #[ignore]
+    fn replay_recorded_frames() {
+        let Ok(dir) = std::env::var("SCROLL_FRAMES") else {
+            eprintln!("set SCROLL_FRAMES to a directory of frames");
+            return;
+        };
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.extension().is_some_and(|ext| ext == "png")
+                    && path.file_stem().is_some_and(|stem| stem != "stitched")
+            })
+            .collect();
+        paths.sort();
+
+        // `SCROLL_CROP=x,y,w,h` replays only part of each frame - the region a
+        // user would have drawn over one pane of a window.
+        let crop: Option<Vec<u32>> = std::env::var("SCROLL_CROP")
+            .ok()
+            .map(|value| value.split(',').map(|n| n.parse().unwrap()).collect());
+        let load = |path: &std::path::Path| {
+            let frame = image::open(path).unwrap().to_rgba8();
+            match &crop {
+                Some(c) => image::imageops::crop_imm(&frame, c[0], c[1], c[2], c[3]).to_image(),
+                None => frame,
+            }
+        };
+        let mut stitcher = Stitcher::new(load(&paths[0])).unwrap();
+        for path in &paths[1..] {
+            let started = std::time::Instant::now();
+            let advance = stitcher.push(load(path)).unwrap();
+            println!(
+                "{} {:?} {:?} height {} ({:?})",
+                path.file_name().unwrap().to_string_lossy(),
+                advance,
+                stitcher.diagnosis(),
+                stitcher.height(),
+                started.elapsed()
+            );
+        }
+        stitcher
+            .finish()
+            .unwrap()
+            .save(std::path::Path::new(&dir).join("stitched.png"))
+            .unwrap();
+    }
 
     /// A tall image whose every row is a different, recognisable colour.
     ///
@@ -895,6 +1231,96 @@ mod tests {
 
         let stitched = stitcher.finish().unwrap();
         assert_same(&stitched, &window(&page, 0, top + frame_height, 0, 0));
+    }
+
+    /// A pane beside the scroll that stays put - a sidebar, a folder list -
+    /// with something different on every row, so no whole row of one frame is
+    /// ever found in another.
+    fn beside_sidebar(page_window: &RgbaImage, sidebar: u32) -> RgbaImage {
+        RgbaImage::from_fn(page_window.width() + sidebar, page_window.height(), |x, y| {
+            if x < sidebar {
+                image::Rgba([(y * 13 % 256) as u8, (x * 31 % 256) as u8, 77, 255])
+            } else {
+                *page_window.get_pixel(x - sidebar, y)
+            }
+        })
+    }
+
+    /// Whole rows never match when part of the region stands still, which is
+    /// what lost half the frames of a documentation page with sticky sidebars
+    /// and every frame of a mail client captured with its folder pane. The
+    /// scrolling columns alone carry the match, and the still pane is cropped
+    /// away rather than repeated down the side of the result.
+    #[test]
+    fn a_still_pane_beside_the_scroll_neither_stops_it_nor_repeats() {
+        let page = ruler(60, 600);
+        let frame_height = 150;
+        let frame = |top| beside_sidebar(&window(&page, top, frame_height, 0, 0), 20);
+
+        let mut stitcher = Stitcher::new(frame(0)).unwrap();
+        let mut top = 0;
+        for step in [40, 63, 25, 90, 51] {
+            top += step;
+            assert_eq!(stitcher.push(frame(top)).unwrap(), Advance::Added(step), "at {top}");
+        }
+
+        let stitched = stitcher.finish().unwrap();
+        assert_same(&stitched, &window(&page, 0, top + frame_height, 0, 0));
+    }
+
+    /// A header that sticks to the top partway through a capture was, in the
+    /// frame where it stuck, still scrolling in the previous one - so it lines
+    /// up at how far it travelled before it stuck, not how far the page moved.
+    /// Being at the top it was asked first, and it decided the frame alone.
+    ///
+    /// Proportioned like the page it was found on: the header is a small part
+    /// of the frame. One nearly as tall as the stretch of page the first pass
+    /// looks at can still outvote it - a known limit, not a case met so far.
+    #[test]
+    fn a_header_that_becomes_sticky_does_not_decide_the_offset() {
+        let page = ruler(40, 1200);
+        let frame_height = 600;
+        let (bar_at, bar_height) = (100, 40);
+        let frame = |top: u32| {
+            RgbaImage::from_fn(40, frame_height, |x, y| {
+                if top > bar_at && y < bar_height {
+                    *page.get_pixel(x, bar_at + y)
+                } else {
+                    *page.get_pixel(x, top + y)
+                }
+            })
+        };
+
+        let mut stitcher = Stitcher::new(frame(0)).unwrap();
+        assert_eq!(stitcher.push(frame(150)).unwrap(), Advance::Added(150));
+    }
+
+    /// The end of a page bounces: it overshoots and settles a pixel or two
+    /// back. Settling back down must not append the same rows again.
+    #[test]
+    fn a_page_that_bounces_back_adds_nothing_twice() {
+        let page = ruler(40, 600);
+        let frame_height = 150;
+
+        let mut stitcher = Stitcher::new(window(&page, 0, frame_height, 0, 0)).unwrap();
+        assert_eq!(
+            stitcher.push(window(&page, 100, frame_height, 0, 0)).unwrap(),
+            Advance::Added(100)
+        );
+        for top in [98, 100, 99, 100] {
+            assert_eq!(
+                stitcher.push(window(&page, top, frame_height, 0, 0)).unwrap(),
+                Advance::Unchanged,
+                "at {top}"
+            );
+        }
+        assert_eq!(
+            stitcher.push(window(&page, 130, frame_height, 0, 0)).unwrap(),
+            Advance::Added(30)
+        );
+
+        let stitched = stitcher.finish().unwrap();
+        assert_same(&stitched, &window(&page, 0, 130 + frame_height, 0, 0));
     }
 
     /// A sticky header must appear once, and must not be mistaken for the page

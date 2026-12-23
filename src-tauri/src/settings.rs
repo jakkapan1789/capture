@@ -25,6 +25,13 @@ pub const DEFAULT_HOTKEY: &str = "CommandOrControl+Shift+2";
 /// gigabyte and a half.
 pub const DEFAULT_KEEP_DAYS: u32 = 90;
 
+/// How many favourite colours are kept.
+///
+/// Not limited by the toolbar: it shows the first few and the rest open in a
+/// grid (`FavoriteColors.tsx`, which repeats this number). The cap is only there
+/// so a list kept growing for years stays something a person can scan.
+pub const MAX_FAVORITE_COLORS: usize = 32;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -36,12 +43,13 @@ pub struct Settings {
     /// doing, and silently replacing what is in it is not a thing to opt someone
     /// into.
     pub auto_copy_to_clipboard: bool,
-    /// Delete captures older than this many days, or `None` to keep them all.
+    /// Retire captures older than this many days, or `None` to keep them all.
     ///
     /// On by default, which is the one preference here that removes the user's
     /// own data - so two things make it safe rather than merely convenient.
-    /// Deletions go to the OS trash like every other delete in this app (see
-    /// `storage::remove_files`), so a sweep is recoverable; and the sweep says
+    /// Retired captures are moved into the Deleted folder like every other
+    /// delete in this app (see `storage::delete_items`), so a sweep is
+    /// recoverable and never unlinks anything; and the sweep says
     /// what it did rather than happening silently, because a library that
     /// quietly shrank would be indistinguishable from one that lost captures.
     pub keep_days: Option<u32>,
@@ -53,6 +61,10 @@ pub struct Settings {
     /// also why this file cannot live in the folder it names - see
     /// `commands::settings_path`.
     pub capture_folder: Option<PathBuf>,
+    /// Colours the user keeps to hand, as `#rrggbb`, in display order - newest
+    /// and most recently picked from the full list first. The first few are
+    /// swatches in the editor's toolbar.
+    pub favorite_colors: Vec<String>,
 }
 
 impl Default for Settings {
@@ -62,6 +74,7 @@ impl Default for Settings {
             auto_copy_to_clipboard: false,
             keep_days: Some(DEFAULT_KEEP_DAYS),
             capture_folder: None,
+            favorite_colors: Vec::new(),
         }
     }
 }
@@ -85,6 +98,31 @@ pub struct PreferencesPatch {
     /// when the field is actually there, which is what separates them.
     #[serde(default, deserialize_with = "present")]
     pub keep_days: Option<Option<u32>>,
+    /// The whole list, replacing the stored one. Cleaned by
+    /// [`clean_favorite_colors`] on the way in.
+    pub favorite_colors: Option<Vec<String>>,
+}
+
+/// Favourite colours as they are kept: `#rrggbb` in lower case, each once, and
+/// no more than [`MAX_FAVORITE_COLORS`].
+///
+/// The list arrives from the frontend and is drawn straight into a `style`
+/// attribute, so anything that is not a plain hex colour is dropped here rather
+/// than trusted. Lower case so `#FF0000` and `#ff0000` are one favourite, not
+/// two swatches that look the same.
+pub fn clean_favorite_colors(colors: Vec<String>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for color in colors {
+        let color = color.trim().to_ascii_lowercase();
+        let is_hex = color.len() == 7
+            && color.starts_with('#')
+            && color[1..].chars().all(|c| c.is_ascii_hexdigit());
+        if is_hex && !kept.contains(&color) {
+            kept.push(color);
+        }
+    }
+    kept.truncate(MAX_FAVORITE_COLORS);
+    kept
 }
 
 fn present<'de, D>(deserializer: D) -> Result<Option<Option<u32>>, D::Error>
@@ -101,6 +139,9 @@ impl Settings {
         }
         if let Some(value) = patch.keep_days {
             self.keep_days = value;
+        }
+        if let Some(value) = patch.favorite_colors {
+            self.favorite_colors = clean_favorite_colors(value);
         }
     }
 
@@ -138,6 +179,28 @@ pub fn save(path: &Path, settings: &Settings) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favourite_colours_are_cleaned_on_the_way_in() {
+        let cleaned = clean_favorite_colors(
+            ["#FF0000", "#ff0000", "red", "#12345", "#gggggg", " #00ff00 ", "url(x)"]
+                .map(String::from)
+                .to_vec(),
+        );
+        assert_eq!(cleaned, ["#ff0000", "#00ff00"]);
+
+        // Order is kept, and the list is cut at the cap rather than refused.
+        let many: Vec<String> = (0..MAX_FAVORITE_COLORS + 5).map(|n| format!("#0000{n:02x}")).collect();
+        let cleaned = clean_favorite_colors(many.clone());
+        assert_eq!(cleaned, many[..MAX_FAVORITE_COLORS]);
+    }
+
+    #[test]
+    fn a_settings_file_from_before_favourites_still_loads() {
+        let settings: Settings = serde_json::from_str(r#"{"autoCopyToClipboard":true}"#).unwrap();
+        assert!(settings.auto_copy_to_clipboard);
+        assert!(settings.favorite_colors.is_empty());
+    }
 
     #[test]
     fn falls_back_to_defaults_when_the_file_is_unreadable() {
@@ -208,6 +271,7 @@ mod tests {
             auto_copy_to_clipboard: false,
             keep_days: Some(90),
             capture_folder: Some(PathBuf::from("/somewhere/else")),
+            favorite_colors: vec!["#ff0000".into()],
         };
 
         settings.apply(PreferencesPatch {
@@ -230,6 +294,11 @@ mod tests {
             settings.capture_folder.as_deref(),
             Some(Path::new("/somewhere/else")),
             "the captures folder must survive an unrelated preference change"
+        );
+        assert_eq!(
+            settings.favorite_colors,
+            ["#ff0000"],
+            "favourite colours must survive an unrelated preference change"
         );
 
         settings.apply(PreferencesPatch::default());

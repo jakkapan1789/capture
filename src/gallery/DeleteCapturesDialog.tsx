@@ -8,7 +8,7 @@
  * screen" - and said "All 60 captures will be deleted" while thousands stayed.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import Select from "../components/Select";
 import { TrashIcon } from "../lib/icons";
@@ -74,7 +74,16 @@ export default function DeleteCapturesDialog({ total, onDelete, onClose }: Props
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose, busy]);
 
-  const cutoff = cutoffFor(filter, before);
+  /**
+   * Fixed when the filter or date changes, not on every render.
+   *
+   * The day-based presets read `Date.now()`, so recomputing on each render gave
+   * a new cutoff every time - and the count effect below depends on it. Its own
+   * `setMatches(null)` re-rendered, which moved the cutoff, which cancelled the
+   * pending count and started another: "Counting..." forever. "Everything" was
+   * unaffected only because its cutoff is a constant `null`.
+   */
+  const cutoff = useMemo(() => cutoffFor(filter, before), [filter, before]);
 
   /**
    * How many the cutoff covers, counted by the backend.
@@ -135,7 +144,7 @@ export default function DeleteCapturesDialog({ total, onDelete, onClose }: Props
         <section className="setting">
           <div className="setting-text">
             <strong>Which captures</strong>
-            <span>Deleting removes the image and its annotations.</span>
+            <span>The image and its annotations move to the Deleted folder; open it from Settings to free up space.</span>
           </div>
 
           <Select

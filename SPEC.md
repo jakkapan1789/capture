@@ -764,7 +764,10 @@ Measured in a headless browser:
 | About, collapsed | 334px |
 
 Settings breaks down as Shortcut 179px, Capture 87px, Storage 175px, plus
-header, footer and padding.
+header, footer and padding. **Settings has since become a full-window page**
+(see *Preferences*) with its own scrolling body, so it no longer sets a height
+requirement at all; the row is kept as the record of why the floor is where it
+is.
 
 **The floor is no longer what keeps those usable, and should not be raised to
 try.** `.modal` is bounded at `calc(100vh - 48px)` and scrolls, so a dialog
@@ -792,26 +795,37 @@ large monitor.
 adding the ellipse tool alone moved the width from 883 to 919, and adding one
 retention row moved Settings from 538 to 626.
 
-## Deleting a capture moves it to the trash
+## Deleting a capture moves it to the Deleted folder
 
-Deletion goes through the OS trash - Recycle Bin on Windows, Trash on macOS - via
-the `trash` crate, not `fs::remove_file`. Two reasons, and the second is the one
-that forced it:
+Nothing in this app unlinks a capture. `storage::delete_items` renames every file
+of a capture - PNG, thumbnail, JSON, cut-out pieces - into `<gallery>/Deleted/`,
+and `prune_pieces` does the same with a piece no annotation refers to any more.
+Settings has a **Show** button that reveals the folder; emptying it is the user's
+job, in their own file manager.
 
-A deleted capture can be recovered, which fits an app whose whole point is not
-losing your edits.
+The reason is antivirus. An unsigned app that captures the screen and then
+deletes a burst of files looks exactly like ransomware or a wiper to Windows
+antivirus, which quarantined a bulk delete here. Unlinking did that first; moving
+to the Recycle Bin through the `trash` crate (the Shell's `IFileOperation`) was
+the next attempt, and is still a delete as far as those heuristics go. A rename
+inside one folder removes nothing and changes no file's contents. It is a
+mitigation, not a cure: the real fix is a code-signing certificate.
 
-And an unsigned app that captures the screen and then unlinks a burst of files
-looks exactly like ransomware or a wiper to Windows antivirus - which quarantined
-a bulk delete here. The trash crate uses the Shell's own `IFileOperation`
-(`FOF_ALLOWUNDO`), the same call Explorer makes, so the removal is indistinguishable
-from a normal delete rather than a heuristic match. It is a mitigation, not a
-cure: the real fix is a code-signing certificate, without which a native
-screen-capturing binary will keep drawing suspicion.
+Two properties keep it cheap and safe:
 
-Tests never touch the real trash. `remove_files` permanently deletes under
-`#[cfg(test)]`, so the suite stays hermetic and needs no trash to exist; an
-`#[ignore]`d test exercises the actual crate against the real Trash on demand.
+- **It is inside the gallery directory**, so it is always on the same volume and
+  a move is always a plain rename. And `scan` only reads `*.json` entries directly
+  in the gallery, so the listing walks past the whole folder - deleted captures
+  cost it nothing, which is the point of moving them out at all.
+- **Nothing is overwritten.** A name already taken in the folder gets a ` (n)`
+  suffix, because `fs::rename` replaces silently on both platforms.
+
+The JSON moves first, since it is what makes a capture a gallery item. If it
+will not move - a file locked on Windows - the capture stays whole and listed,
+and the call reports it once the rest of the batch is done.
+
+Retention (`keep_days`) goes through the same path, so the age sweep frees no
+disk space by itself either.
 
 ## The library lives in the pictures directory, named after the product
 
@@ -937,6 +951,15 @@ history index + auto-cleanup, pin-on-top, JPG/WebP export.
 
 ## Preferences
 
+Settings is a **page**, not a dialog - the Windows Snipping Tool layout. It
+covers the whole window, groups are cards down a centred column, and a back
+arrow (or Escape) returns to where the user was. `SettingsPage` is
+`position: fixed` *over* the app rather than rendered in the editor's place: the
+editor stays mounted underneath, so an open capture keeps its undo history and
+any edit still waiting on autosave. It sits below `.modal-backdrop` so About,
+opened from it, lands on top; while About is up the page ignores Escape
+(`covered`), or one key press would close both.
+
 Settings are a list of named groups, so a new preference has an obvious home
 rather than being appended to whatever row happened to be last. The buttons that
 act on the hotkey sit with the hotkey; in the footer they read as applying to
@@ -954,12 +977,10 @@ your own files from inside the app, and it is where a configurable location
 would have to go anyway. About answers "what is this and who made it"; nothing
 on it is actionable except the support address.
 
-About is reachable two ways and behaves differently in each. Opened from
-Settings it offers **Back**, which returns to Settings; opened from the
-application menu there is nothing behind it, so it offers Close instead - a Back
-button there would open a dialog the user never opened. Escape follows whichever
-of the two is showing, so it never skips a step. `App` remembers which route was
-taken; the dialog just renders what it is given.
+About is reachable two ways - from Settings and from the application menu - and
+offers **Close** in both. Opened from Settings it sits over the Settings page,
+which stays open underneath, so closing it already lands the user back there; a
+Back button would only be a second name for the same action.
 
 `auto_copy_to_clipboard` defaults to **off**. The clipboard is shared with
 everything else the user is doing, and silently replacing its contents is not

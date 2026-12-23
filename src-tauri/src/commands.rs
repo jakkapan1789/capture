@@ -149,6 +149,7 @@ pub struct SettingsView {
     pub capture_folder: String,
     /// Whether that is the default library folder rather than one the user chose.
     pub capture_folder_is_default: bool,
+    pub favorite_colors: Vec<String>,
 }
 
 /// `anyhow` errors do not implement `Serialize`, and the frontend only ever shows
@@ -160,13 +161,13 @@ fn to_string_err<T>(result: anyhow::Result<T>) -> Result<T, String> {
 /// Run a command's work off the main thread.
 ///
 /// A **synchronous** `#[tauri::command]` runs on the main thread, so every file
-/// read, write and trash operation inside one stalls the event loop that is
+/// read, write and move inside one stalls the event loop that is
 /// drawing the UI - which is why `recognize_text` was already written as an
 /// async command around `spawn_blocking`, and why `open_region_overlay` has to
 /// be. The file-backed gallery commands have the same problem in smaller
 /// pieces, paid constantly: listing walks every capture's JSON on every
-/// refresh, a capture open reads a multi-megabyte PNG, and a batch delete hands
-/// a few hundred paths to the Shell and waits.
+/// refresh, a capture open reads a multi-megabyte PNG, and a batch delete moves
+/// a few hundred files.
 ///
 /// Writes are **not** routed through here. Two `save_annotations` calls landing
 /// on different pool threads could interleave their `fs::write`s and tear the
@@ -1331,7 +1332,7 @@ pub async fn delete_gallery_item<R: Runtime>(app: AppHandle<R>, id: String) -> R
 /// One command rather than a call per id: a cleanup can span hundreds of
 /// captures, and each round trip would otherwise re-resolve the gallery path and
 /// re-cross the IPC boundary. The whole set is then removed in one storage call,
-/// which is what keeps the directory scan and the trash operation to one each.
+/// which is what keeps the directory scan to one.
 ///
 /// A malformed id is reported but does not abort the batch - it is the one
 /// failure that can be told apart before touching the disk, and the rest of a
@@ -1361,6 +1362,17 @@ pub async fn delete_gallery_items<R: Runtime>(
         }
     })
     .await
+}
+
+/// The folder deleted captures are moved into, so the UI can open it and the
+/// user can empty it themselves - the app never does. Created if it is not there
+/// yet, so the file manager always has something to open.
+#[tauri::command]
+pub fn deleted_folder_path<R: Runtime>(app: AppHandle<R>) -> Result<String, String> {
+    let deleted = storage::deleted_dir(&gallery_dir(&app)?);
+    std::fs::create_dir_all(&deleted)
+        .map_err(|e| format!("could not create {}: {e}", deleted.display()))?;
+    Ok(deleted.to_string_lossy().into_owned())
 }
 
 /// Where a capture's PNG lives on disk, so the UI can reveal it.
@@ -1545,10 +1557,12 @@ fn view<R: Runtime>(app: &AppHandle<R>, settings: &Settings) -> SettingsView {
         default_hotkey: settings::DEFAULT_HOTKEY.to_string(),
         auto_copy_to_clipboard: settings.auto_copy_to_clipboard,
         keep_days: settings.keep_days,
+        favorite_colors: settings.favorite_colors.clone(),
     }
 }
 
-/// Delete captures older than the retention window, once, at startup.
+/// Move captures older than the retention window into the Deleted folder, once,
+/// at startup.
 ///
 /// Startup rather than on a timer: a sweep that fired while the app was open
 /// could delete the capture being edited out from under the editor, and nothing

@@ -2,11 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 
 import { buildAccelerator, formatAccelerator, isModifierCode, MAX_KEYS } from "../lib/hotkey";
 import {
-  appInfo,
+  deletedFolderPath,
   getSettings,
   setCaptureHotkey,
   updatePreferences,
-  type AppInfo,
   type PreferencesPatch,
   type SettingsView,
 } from "../lib/ipc";
@@ -14,7 +13,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import Select from "../components/Select";
 import Toggle from "../components/Toggle";
-import { FolderIcon, InfoIcon } from "../lib/icons";
+import { BackIcon, FolderIcon, InfoIcon } from "../lib/icons";
 
 /**
  * Retention windows offered, in days. `0` stands for "keep everything".
@@ -33,6 +32,11 @@ const KEEP_OPTIONS = [
 
 interface Props {
   onClose: () => void;
+  /**
+   * Something is open on top of this page - About, reached from its footer - so
+   * Escape belongs to that and must not also take the user out of Settings.
+   */
+  covered?: boolean;
   onShowAbout: () => void;
   /**
    * Announces every saved change, so the rest of the app can act on a preference
@@ -47,20 +51,23 @@ interface Props {
   onCaptureFolderChange: (folder: string | null) => Promise<SettingsView>;
 }
 
-export default function SettingsDialog({
+/**
+ * Settings, as a page of its own rather than a dialog over the editor.
+ *
+ * Laid out like the Windows Snipping Tool's settings: it takes over the whole
+ * window, groups sit in cards down a centred column, and a back arrow in the
+ * header returns to where the user was. It covers the app instead of replacing
+ * it, so a capture open in the editor stays mounted underneath - its undo
+ * history and any edit still waiting on autosave survive a trip to Settings.
+ */
+export default function SettingsPage({
   onClose,
+  covered = false,
   onShowAbout,
   onSettingsChange,
   onCaptureFolderChange,
 }: Props) {
   const [settings, setSettings] = useState<SettingsView | null>(null);
-  /**
-   * Runtime facts - which platform, so the retention hint can name its trash.
-   *
-   * The captures folder used to be read from here too. It is a setting now, so it
-   * arrives with the settings view instead and changes along with it.
-   */
-  const [info, setInfo] = useState<AppInfo | null>(null);
   const [recording, setRecording] = useState(false);
   /** Modifiers shown live while the user is still holding keys down. */
   const [held, setHeld] = useState("");
@@ -106,8 +113,20 @@ export default function SettingsDialog({
       .catch((cause) => setError(`Could not load settings: ${cause}`));
   }, [applyView]);
 
-  useEffect(() => {
-    void appInfo().then(setInfo).catch(() => setInfo(null));
+  /**
+   * Reveal the Deleted folder, where every deleted capture is moved.
+   *
+   * The app never erases a capture itself - see `storage::delete_items` - so this
+   * is how the user gets the space back: they empty the folder in their own file
+   * manager.
+   */
+  const showDeletedFolder = useCallback(async () => {
+    setFolderError(null);
+    try {
+      await revealItemInDir(await deletedFolderPath());
+    } catch (cause) {
+      setFolderError(`Could not open the Deleted folder: ${cause}`);
+    }
   }, []);
 
   const setPreference = useCallback(
@@ -272,15 +291,15 @@ export default function SettingsDialog({
     };
   }, [recording, commit]);
 
-  // Escape closes the dialog, but only when not mid-recording.
+  // Escape goes back, but only when not mid-recording and nothing is on top.
   useEffect(() => {
-    if (recording) return;
+    if (recording || covered) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [recording, onClose]);
+  }, [recording, covered, onClose]);
 
   const hotkey = settings?.captureRegionHotkey ?? null;
 
@@ -290,19 +309,23 @@ export default function SettingsDialog({
       ? formatAccelerator(hotkey)
       : "Disabled";
 
-  // Clicking the backdrop deliberately does nothing: recording a shortcut means
-  // holding modifiers down, and a stray click outside dismissing the dialog
-  // mid-gesture would lose the combination being set. Escape and the close
-  // button are the only ways out.
   return (
-    <div className="modal-backdrop">
-      <div className="modal" role="dialog" aria-modal="true" aria-label="Settings">
-        <header className="modal-header">
-          <h2>Settings</h2>
-          <button type="button" className="modal-close" onClick={onClose} title="Close">
-            &times;
-          </button>
-        </header>
+    <div className="settings-page" role="dialog" aria-modal="true" aria-label="Settings">
+      <header className="settings-page-header">
+        <button
+          type="button"
+          className="settings-back"
+          onClick={onClose}
+          disabled={recording}
+          title="Back (Esc)"
+          aria-label="Back"
+        >
+          <BackIcon size={16} />
+        </button>
+        <h2>Settings</h2>
+      </header>
+
+      <div className="settings-page-scroll">
 
         <section className="setting-group">
           <h3 className="setting-group-title">Shortcut</h3>
@@ -402,8 +425,7 @@ export default function SettingsDialog({
             <div className="setting-text">
               <strong>Keep captures for</strong>
               <span>
-                Older ones are moved to the {info?.os === "windows" ? "Recycle Bin" : "Trash"} when
-                the app starts, so they can still be recovered.
+                Older ones are moved to the Deleted folder when the app starts.
               </span>
             </div>
 
@@ -470,20 +492,44 @@ export default function SettingsDialog({
               Change...
             </button>
           </div>
+
+          <div className="setting">
+            <div className="setting-text">
+              <strong>Deleted captures</strong>
+              <span>
+                Deleting only moves a capture into the Deleted folder - nothing is
+                erased. Empty that folder yourself to free up space.
+              </span>
+            </div>
+
+            <button
+              type="button"
+              className="btn"
+              disabled={!settings}
+              onClick={() => void showDeletedFolder()}
+              title="Open the Deleted folder in the file manager"
+            >
+              <FolderIcon size={15} />
+              Show
+            </button>
+          </div>
         </section>
 
-        <footer className="modal-footer">
-          {/* Left-aligned: About is not an action on these settings. */}
-          <button type="button" className="btn btn-quiet" onClick={onShowAbout}>
-            <InfoIcon size={15} />
-            About {__PRODUCT_NAME__}
-          </button>
-          <div className="modal-footer-spacer" />
-          <button type="button" className="btn" onClick={onClose}>
-            Done
-          </button>
-        </footer>
+        <section className="setting-group">
+          <h3 className="setting-group-title">About</h3>
 
+          <div className="setting">
+            <div className="setting-text">
+              <strong>{__PRODUCT_NAME__}</strong>
+              <span>Version, credits and third-party licences.</span>
+            </div>
+
+            <button type="button" className="btn" onClick={onShowAbout}>
+              <InfoIcon size={15} />
+              About
+            </button>
+          </div>
+        </section>
       </div>
     </div>
   );

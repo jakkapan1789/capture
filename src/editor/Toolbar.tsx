@@ -2,6 +2,7 @@ import { Fragment, type ComponentType, type ReactNode } from "react";
 
 import Select from "../components/Select";
 import ShapeMenu from "./ShapeMenu";
+import FavoriteColors from "./FavoriteColors";
 
 import {
   ArrowIcon,
@@ -67,6 +68,8 @@ interface Props {
   showColor: boolean;
   color: string;
   onColorChange: (color: string) => void;
+  favoriteColors: string[];
+  onFavoriteColorsChange: (colors: string[]) => void;
   showFontSize: boolean;
   fontSize: number;
   onFontSizeChange: (size: number) => void;
@@ -99,6 +102,8 @@ export default function Toolbar({
   showColor,
   color,
   onColorChange,
+  favoriteColors,
+  onFavoriteColorsChange,
   showFontSize,
   fontSize,
   onFontSizeChange,
@@ -228,6 +233,14 @@ export default function Toolbar({
             title={`Current colour ${color}`}
             aria-hidden="true"
           />
+
+          <FavoriteColors
+            color={color}
+            favorites={favoriteColors}
+            onPick={onColorChange}
+            onChange={onFavoriteColorsChange}
+          />
+
           <label className="color-pick" title="Choose a colour">
             <input
               type="color"
@@ -358,3 +371,4 @@ export default function Toolbar({
     </div>
   );
 }
+

@@ -45,12 +45,13 @@ import {
   setCaptureFolder,
   type CaptureMeta,
   type SettingsView,
+  updatePreferences,
 } from "./lib/ipc";
 import { loadImageFromBlob } from "./lib/images";
 import type { Annotation } from "./lib/types";
 import RegionOverlay from "./overlay/RegionOverlay";
 import ScrollOutline from "./overlay/ScrollOutline";
-import SettingsDialog from "./settings/SettingsDialog";
+import SettingsPage from "./settings/SettingsPage";
 
 /** Every window loads the same bundle; the label decides which app it gets. */
 const OVERLAY_LABEL = "region-overlay";
@@ -111,13 +112,10 @@ function CaptureApp() {
   /** Whether the all-captures grid is showing in place of the editor. */
   const [viewAll, setViewAll] = useState(false);
   /**
-   * Whether About is open, and whether Settings is waiting behind it.
-   *
-   * Reached from Settings it should hand back to Settings; reached from the
-   * application menu there is nothing behind it, and the dialog offers Close
-   * instead of a Back button that would open something the user never opened.
+   * Whether About is open. Opened from Settings it sits over the Settings page,
+   * which stays open underneath, so closing it returns there by itself.
    */
-  const [about, setAbout] = useState<null | "standalone" | "from-settings">(null);
+  const [about, setAbout] = useState(false);
   const [permissionOpen, setPermissionOpen] = useState(false);
   const [clipboard, setClipboard] = useState<ObjectClipboard>({
     annotations: [],
@@ -146,6 +144,22 @@ function CaptureApp() {
     void getSettings()
       .then(setSettings)
       .catch((error) => console.error("could not read settings", error));
+  }, []);
+
+  /**
+   * Replace the favourite colours. Applied on screen at once and then saved;
+   * the saved view comes back cleaned, so it is what the toolbar ends up
+   * showing. A failed save puts the list back as it was.
+   */
+  const changeFavoriteColors = useCallback(async (colors: string[]) => {
+    const before = settingsRef.current;
+    setSettings((current) => (current ? { ...current, favoriteColors: colors } : current));
+    try {
+      setSettings(await updatePreferences({ favoriteColors: colors }));
+    } catch (error) {
+      console.error("could not save favourite colours", error);
+      setSettings(before);
+    }
   }, []);
 
   const flash = useCallback((message: string) => {
@@ -323,8 +337,8 @@ function CaptureApp() {
       const gone = event.payload;
       flash(
         gone === 1
-          ? "Removed 1 capture past the age limit"
-          : `Removed ${gone} captures past the age limit`,
+          ? "Moved 1 capture past the age limit to the Deleted folder"
+          : `Moved ${gone} captures past the age limit to the Deleted folder`,
       );
       void refresh();
     });
@@ -334,7 +348,7 @@ function CaptureApp() {
   }, [flash, refresh]);
 
   useEffect(() => {
-    const unlisten = listen(MENU_ABOUT, () => setAbout("standalone"));
+    const unlisten = listen(MENU_ABOUT, () => setAbout(true));
     return () => {
       void unlisten.then((off) => off());
     };
@@ -377,9 +391,9 @@ function CaptureApp() {
   /**
    * Take captures off screen first, remove their files afterwards.
    *
-   * The removal goes through the OS trash, which is a Shell file operation
-   * costing real milliseconds - waiting on it before repainting is what made
-   * deleting a large selection feel like a hang. Nothing on screen depends on
+   * The removal moves every file of every capture into the Deleted folder,
+   * which costs real milliseconds on a large selection - waiting on it before
+   * repainting is what made deleting one feel like a hang. Nothing on screen depends on
    * the result, so the strip updates now and the files follow.
    *
    * The reconciling `refresh` at the end is what makes a failed delete visible:
@@ -608,6 +622,8 @@ function CaptureApp() {
             actions={captureActions}
             clipboard={clipboard}
             onClipboardChange={setClipboard}
+            favoriteColors={settings?.favoriteColors ?? []}
+            onFavoriteColorsChange={(colors) => void changeFavoriteColors(colors)}
           />
           </Suspense>
         ) : (
@@ -628,29 +644,17 @@ function CaptureApp() {
       </div>
 
       {settingsOpen && (
-        <SettingsDialog
+        <SettingsPage
           onClose={() => setSettingsOpen(false)}
+          covered={about}
           onSettingsChange={setSettings}
           onCaptureFolderChange={changeCaptureFolder}
-          onShowAbout={() => {
-            setSettingsOpen(false);
-            setAbout("from-settings");
-          }}
+          onShowAbout={() => setAbout(true)}
         />
       )}
 
       {about && (
-        <AboutDialog
-          onClose={() => setAbout(null)}
-          onBack={
-            about === "from-settings"
-              ? () => {
-                  setAbout(null);
-                  setSettingsOpen(true);
-                }
-              : undefined
-          }
-        />
+        <AboutDialog onClose={() => setAbout(false)} />
       )}
 
       {permissionOpen && <PermissionDialog onClose={() => setPermissionOpen(false)} />}
